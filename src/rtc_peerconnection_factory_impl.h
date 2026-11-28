@@ -10,6 +10,10 @@
 #include "rtc_audio_device_impl.h"
 #include "rtc_audio_processing_impl.h"
 #include "rtc_base/thread.h"
+#if defined(LIBWEBRTC_NEURAL_RESIDUAL_ECHO_ESTIMATOR)
+#include "api/scoped_refptr.h"
+#include "modules/audio_processing/aec3/neural_residual_echo_estimator/neural_residual_echo_model.h"
+#endif
 #include "rtc_peerconnection.h"
 #include "rtc_peerconnection_factory.h"
 #include "rtc_video_device_impl.h"
@@ -85,12 +89,16 @@ class RTCPeerConnectionFactoryImpl : public RTCPeerConnectionFactory {
   scoped_refptr<RTCRtpCapabilities> GetRtpReceiverCapabilities(
       RTCMediaType media_type) override;
 
+  bool SetNeuralResidualEchoModel(const uint8_t* data, size_t size) override;
+
   webrtc::Thread* signaling_thread() { return signaling_thread_.get(); }
 
  protected:
   void CreateAudioDeviceModule_w();
 
   void DestroyAudioDeviceModule_w();
+
+  void CreateAudioProcessing_w();
 
   webrtc::scoped_refptr<libwebrtc::LocalAudioSource>
   CreateAudioSourceWithOptions(webrtc::AudioOptions* options,
@@ -123,6 +131,10 @@ class RTCPeerConnectionFactoryImpl : public RTCPeerConnectionFactory {
   webrtc::scoped_refptr<webrtc::CustomAudioTransportFactory>
       audio_transport_factory_;
   webrtc::Environment env_;
+#if defined(LIBWEBRTC_NEURAL_RESIDUAL_ECHO_ESTIMATOR)
+  webrtc::scoped_refptr<webrtc::NeuralResidualEchoModel>
+      neural_residual_echo_model_;
+#endif
 };
 
 }  // namespace libwebrtc

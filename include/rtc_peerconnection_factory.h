@@ -73,6 +73,20 @@ class RTCPeerConnectionFactory : public RefCountInterface {
 
   virtual scoped_refptr<RTCRtpCapabilities> GetRtpReceiverCapabilities(
       RTCMediaType media_type) = 0;
+
+  /**
+   * Loads a TFLite residual echo model that the echo canceller uses to
+   * suppress echo left after linear cancellation. Call it before
+   * Initialize() and GetAudioProcessing(), which create the audio processing
+   * module. The model only has an effect while software echo cancellation
+   * runs.
+   *
+   * Returns false if this build does not include the neural residual echo
+   * estimator, `data` is not a valid model, or the audio processing module
+   * already exists.
+   */
+  virtual bool SetNeuralResidualEchoModel(const uint8_t* data,
+                                          size_t size) = 0;
 };
 
 }  // namespace libwebrtc

@@ -287,6 +287,14 @@ rtc_shared_library("libwebrtc") {
     "//third_party/libyuv",
   ]
 
+  # Lets RTCPeerConnectionFactory::SetNeuralResidualEchoModel() load a model.
+  # Without it the method reports the estimator as unsupported.
+  if (rtc_use_neural_residual_echo_estimator) {
+    allow_poison = [ "default_neural_residual_echo_estimator" ]
+    defines += [ "LIBWEBRTC_NEURAL_RESIDUAL_ECHO_ESTIMATOR" ]
+    deps += [ "../modules/audio_processing/aec3/neural_residual_echo_estimator:neural_residual_echo_model" ]
+  }
+
   # screen capture device
   if (libwebrtc_desktop_capture) {
     sources += [

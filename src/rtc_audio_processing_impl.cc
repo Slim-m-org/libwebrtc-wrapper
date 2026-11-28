@@ -74,7 +74,9 @@ class CustomProcessingAdapter : public webrtc::CustomProcessing {
   int num_channels_ = 0;
 };
 
-RTCAudioProcessingImpl::RTCAudioProcessingImpl() {
+RTCAudioProcessingImpl::RTCAudioProcessingImpl(
+    std::unique_ptr<webrtc::NeuralResidualEchoEstimator>
+        neural_residual_echo_estimator) {
   capture_post_processor_ = new CustomProcessingAdapter();
   std::unique_ptr<webrtc::CustomProcessing> capture_post_processor(
       capture_post_processor_);
@@ -83,10 +85,14 @@ RTCAudioProcessingImpl::RTCAudioProcessingImpl() {
   std::unique_ptr<webrtc::CustomProcessing> render_pre_processor(
       render_pre_processor_);
 
-  apm_ = webrtc::BuiltinAudioProcessingBuilder()
-             .SetCapturePostProcessing(std::move(capture_post_processor))
-             .SetRenderPreProcessing(std::move(render_pre_processor))
-             .Build(webrtc::CreateEnvironment());
+  webrtc::BuiltinAudioProcessingBuilder builder;
+  builder.SetCapturePostProcessing(std::move(capture_post_processor))
+      .SetRenderPreProcessing(std::move(render_pre_processor));
+  if (neural_residual_echo_estimator) {
+    builder.SetNeuralResidualEchoEstimator(
+        std::move(neural_residual_echo_estimator));
+  }
+  apm_ = builder.Build(webrtc::CreateEnvironment());
 
   webrtc::AudioProcessing::Config config;
   apm_->ApplyConfig(config);

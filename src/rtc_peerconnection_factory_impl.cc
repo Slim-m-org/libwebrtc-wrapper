@@ -9,6 +9,7 @@
 #include "api/video_codecs/builtin_video_encoder_factory.h"
 #include "modules/audio_device/audio_device_impl.h"
 #include "rtc_audio_source_impl.h"
+#include "rtc_base/logging.h"
 #include "rtc_field_trials_impl.h"
 #include "rtc_media_stream_impl.h"
 #include "rtc_mediaconstraints_impl.h"
@@ -27,6 +28,9 @@
 #include "engine/sdk/objc/Framework/Classes/videotoolboxvideocodecfactory.h"
 #endif
 #include <api/task_queue/default_task_queue_factory.h>
+
+#include <utility>
+#include <vector>
 
 namespace libwebrtc {
 
@@ -81,9 +85,7 @@ bool RTCPeerConnectionFactoryImpl::Initialize() {
   }
 
   if (!audio_processing_impl_) {
-    worker_thread_->BlockingCall([this] {
-      audio_processing_impl_ = new RefCountedObject<RTCAudioProcessingImpl>();
-    });
+    worker_thread_->BlockingCall([this] { CreateAudioProcessing_w(); });
   }
 
   if (!audio_transport_factory_) {
@@ -138,6 +140,49 @@ bool RTCPeerConnectionFactoryImpl::Terminate() {
   }
 
   return true;
+}
+
+void RTCPeerConnectionFactoryImpl::CreateAudioProcessing_w() {
+  std::unique_ptr<webrtc::NeuralResidualEchoEstimator> estimator;
+#if defined(LIBWEBRTC_NEURAL_RESIDUAL_ECHO_ESTIMATOR)
+  if (neural_residual_echo_model_) {
+    estimator = neural_residual_echo_model_->CreateEstimator();
+    if (!estimator) {
+      RTC_LOG(LS_ERROR) << "Unable to create a neural residual echo estimator. "
+                           "Continuing without it.";
+    }
+  }
+#endif
+  audio_processing_impl_ =
+      new RefCountedObject<RTCAudioProcessingImpl>(std::move(estimator));
+}
+
+bool RTCPeerConnectionFactoryImpl::SetNeuralResidualEchoModel(
+    const uint8_t* data, size_t size) {
+#if defined(LIBWEBRTC_NEURAL_RESIDUAL_ECHO_ESTIMATOR)
+  if (audio_processing_impl_) {
+    RTC_LOG(LS_ERROR) << "SetNeuralResidualEchoModel() must be called before "
+                         "the audio processing module is created.";
+    return false;
+  }
+  if (data == nullptr || size == 0) {
+    return false;
+  }
+  webrtc::scoped_refptr<webrtc::NeuralResidualEchoModel> model =
+      webrtc::NeuralResidualEchoModel::Create(
+          std::vector<uint8_t>(data, data + size));
+  if (!model) {
+    return false;
+  }
+  neural_residual_echo_model_ = std::move(model);
+  return true;
+#else
+  (void)data;
+  (void)size;
+  RTC_LOG(LS_WARNING) << "This build does not include the neural residual "
+                         "echo estimator.";
+  return false;
+#endif
 }
 
 void RTCPeerConnectionFactoryImpl::CreateAudioDeviceModule_w() {
@@ -198,9 +243,7 @@ scoped_refptr<RTCAudioDevice> RTCPeerConnectionFactoryImpl::GetAudioDevice() {
 scoped_refptr<RTCAudioProcessing>
 RTCPeerConnectionFactoryImpl::GetAudioProcessing() {
   if (!audio_processing_impl_) {
-    worker_thread_->BlockingCall([this] {
-      audio_processing_impl_ = new RefCountedObject<RTCAudioProcessingImpl>();
-    });
+    worker_thread_->BlockingCall([this] { CreateAudioProcessing_w(); });
   }
 
   return audio_processing_impl_;

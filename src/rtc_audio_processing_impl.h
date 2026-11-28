@@ -3,6 +3,7 @@
 
 #include <memory>
 
+#include "api/audio/neural_residual_echo_estimator.h"
 #include "modules/audio_processing/include/audio_processing.h"
 #include "rtc_audio_processing.h"
 
@@ -12,7 +13,11 @@ class CustomProcessingAdapter;
 
 class RTCAudioProcessingImpl : public RTCAudioProcessing {
  public:
-  RTCAudioProcessingImpl();
+  // `neural_residual_echo_estimator` may be null. When set, the echo canceller
+  // uses it to estimate the echo left after linear cancellation.
+  explicit RTCAudioProcessingImpl(
+      std::unique_ptr<webrtc::NeuralResidualEchoEstimator>
+          neural_residual_echo_estimator = nullptr);
   ~RTCAudioProcessingImpl();
   void SetCapturePostProcessing(
       RTCAudioProcessing::CustomProcessing* capture_post_processing) override;
