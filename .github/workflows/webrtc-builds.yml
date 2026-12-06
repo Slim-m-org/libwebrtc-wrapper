@@ -89,7 +89,7 @@ jobs:
           swap-storage: true
 
       - name: Build WebRTC
-        run: chmod +x ./libwebrtc_linux_build.sh && ./libwebrtc_linux_build.sh --arch ${{ matrix.arch }} --profile ${{ matrix.profile }} --commit "${{ github.event.inputs.commitHash }}"
+        run: chmod +x ./libwebrtc_linux_build.sh && ./libwebrtc_linux_build.sh --arch ${{ matrix.arch }} --profile ${{ matrix.profile }} --commit "ba469aa2093ba950066258ca0a59a6fbd1295582"
         working-directory: build
 
       - name: Zip artifact (Unix)
@@ -138,7 +138,7 @@ jobs:
         working-directory: build
 
       - name: Build WebRTC
-        run: .\libwebrtc_win_build.cmd --arch ${{ matrix.arch }} --profile ${{ matrix.profile }} --commit "${{ github.event.inputs.commitHash }}"
+        run: .\libwebrtc_win_build.cmd --arch ${{ matrix.arch }} --profile ${{ matrix.profile }} --commit "ba469aa2093ba950066258ca0a59a6fbd1295582"
         working-directory: build
 
       - name: Zip artifact (Windows)
@@ -180,7 +180,7 @@ jobs:
         working-directory: build
         
       - name: Build WebRTC
-        run: chmod +x ./libwebrtc_apple_build.sh && ./libwebrtc_apple_build.sh --profile ${{ github.event.inputs.configuration || 'release' }} --commit "${{ github.event.inputs.commitHash }}"
+        run: chmod +x ./libwebrtc_apple_build.sh && ./libwebrtc_apple_build.sh --profile ${{ github.event.inputs.configuration || 'release' }} --commit "ba469aa2093ba950066258ca0a59a6fbd1295582"
         working-directory: build
 
       - name: Generate shasum
@@ -236,7 +236,7 @@ jobs:
           swap-storage: true
 
       - name: Build WebRTC
-        run: chmod +x ./libwebrtc_android_build.sh && ./libwebrtc_android_build.sh --profile ${{ matrix.profile }} --commit "${{ github.event.inputs.commitHash }}"
+        run: chmod +x ./libwebrtc_android_build.sh && ./libwebrtc_android_build.sh --profile ${{ matrix.profile }} --commit "ba469aa2093ba950066258ca0a59a6fbd1295582"
         working-directory: build
 
       - name: Rename AAR
