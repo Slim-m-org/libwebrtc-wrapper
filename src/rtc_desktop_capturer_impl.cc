@@ -17,11 +17,18 @@
 #include "rtc_desktop_capturer_impl.h"
 
 #include <algorithm>
+<<<<<<< HEAD
 #include <memory>
 
 #include "api/sequence_checker.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
+=======
+
+#include "api/sequence_checker.h"
+#include "rtc_base/checks.h"
+#include "rtc_base/time_utils.h"
+>>>>>>> a042d6c (fix: subtract capture time from the desktop capture wait)
 #include "third_party/libyuv/include/libyuv.h"
 #ifdef WEBRTC_WIN
 #include "modules/desktop_capture/win/window_capture_utils.h"
@@ -424,10 +431,14 @@ void RTCDesktopCapturerImpl::OnWgcFrame(const webrtc::DesktopFrame& frame) {
 void RTCDesktopCapturerImpl::CaptureFrame() {
   RTC_DCHECK_RUN_ON(thread_.get());
   if (capture_state_ == CS_RUNNING) {
+    const int64_t start_ms = webrtc::TimeMillis();
     capturer_->CaptureFrame();
+    const int64_t elapsed_ms = webrtc::TimeMillis() - start_ms;
+    // Wait only the rest of the frame interval, so capture and convert time does not add to it.
+    const int64_t wait_ms =
+        std::max<int64_t>(int64_t{capture_delay_} - elapsed_ms, 1);
     thread_->PostDelayedHighPrecisionTask(
-        [this]() { CaptureFrame(); },
-        webrtc::TimeDelta::Millis(capture_delay_));
+        [this]() { CaptureFrame(); }, webrtc::TimeDelta::Millis(wait_ms));
   }
 }
 
