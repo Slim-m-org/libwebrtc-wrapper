@@ -113,7 +113,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
+        arch: [x64]
         profile:
           - ${{ github.event.inputs.configuration || 'release' }}
     name: Build libwebrtc.dll for Windows (${{ matrix.arch }}-${{ matrix.profile }})

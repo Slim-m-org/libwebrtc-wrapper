@@ -254,6 +254,25 @@ rtc_shared_library("libwebrtc") {
     ]
   }
 
+  # Media Foundation H.264 encode (NVENC, AMF, QuickSync via their MFTs)
+  if (is_win && !libwebrtc_intel_media_sdk && rtc_use_h265) {
+    sources += [
+      "src/win/wmf_h264/wmf_h264_factory.cc",
+      "src/win/wmf_h264/wmf_h264_factory.h",
+      "src/win/wmf_h264/wmf_h264_session.cc",
+      "src/win/wmf_h264/wmf_h264_session.h",
+    ]
+    defines += [ "LIBWEBRTC_WMF_H264" ]
+    libs += [
+      "mfplat.lib",
+      "mfuuid.lib",
+      "mf.lib",
+      "ole32.lib",
+      "propsys.lib",
+      "strmiids.lib",
+    ]
+  }
+
   if (is_win && is_clang) {
     cflags += [
       "-Wno-microsoft-extra-qualification",
