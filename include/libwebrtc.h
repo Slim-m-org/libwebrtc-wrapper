@@ -48,6 +48,15 @@ class LibWebRTC {
       vector<string> field_trials);
 
   /**
+   * @brief Reports whether a hardware H.264 encoder can really open a session.
+   *
+   * Fills `name` (NUL terminated, at most `name_size` bytes) with the encoder
+   * implementation name such as "NVENC". Returns false when none is usable.
+   */
+  LIB_WEBRTC_API static bool ProbeHardwareH264Encoder(char* name,
+                                                      int name_size);
+
+  /**
    * @brief Creates a new WebRTC PeerConnectionFactory.
    *
    * Creates a new WebRTC PeerConnectionFactory. This method is thread-safe and
