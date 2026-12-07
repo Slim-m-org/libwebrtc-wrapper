@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <oleauto.h>
+#include <strmif.h>
 
 #include <codecapi.h>
 #include <mfapi.h>
