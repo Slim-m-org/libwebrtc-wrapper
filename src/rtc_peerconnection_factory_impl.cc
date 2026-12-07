@@ -22,6 +22,8 @@
 #include "src/win/msdkvideoencoderfactory.h"
 #elif defined(WEBRTC_WIN) && defined(RTC_ENABLE_H265)
 #include "src/win/wmf_h265_factory.h"
+#elif defined(LIBWEBRTC_NVENC)
+#include "src/linux/nvenc/nvenc_h264_factory.h"
 #endif
 #if defined(WEBRTC_IOS)
 #include "engine/sdk/objc/Framework/Classes/videotoolboxvideocodecfactory.h"
@@ -105,6 +107,10 @@ bool RTCPeerConnectionFactoryImpl::Initialize() {
             webrtc::CreateBuiltinVideoEncoderFactory()),
         webrtc::CreateWmfH265DecoderFactory(
             webrtc::CreateBuiltinVideoDecoderFactory()),
+#elif defined(LIBWEBRTC_NVENC)
+        webrtc::CreateNvencH264EncoderFactory(
+            webrtc::CreateBuiltinVideoEncoderFactory()),
+        webrtc::CreateBuiltinVideoDecoderFactory(),
 #else
         webrtc::CreateBuiltinVideoEncoderFactory(),
         webrtc::CreateBuiltinVideoDecoderFactory(),
