@@ -332,4 +332,21 @@ std::unique_ptr<VideoEncoderFactory> CreateWmfH264EncoderFactory(
   return std::make_unique<WmfH264EncoderFactory>(std::move(builtin));
 }
 
+bool ProbeHardwareH264(std::string* name) {
+  std::string error;
+  return HardwareH264Enabled() &&
+         libwebrtc_wmf_h264::WmfH264Session::Probe(false, name, &error);
+}
+
 }  // namespace webrtc
+
+// Plain C export so the Flutter plugin can ask without the C++ wrapper types.
+extern "C" __declspec(dllexport) bool libwebrtc_probe_hardware_h264(
+    char* name, size_t capacity) {
+  std::string found;
+  if (!webrtc::ProbeHardwareH264(&found)) return false;
+  if (name && capacity > 0) {
+    strncpy_s(name, capacity, found.c_str(), _TRUNCATE);
+  }
+  return true;
+}

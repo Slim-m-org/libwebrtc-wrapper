@@ -5,6 +5,7 @@
 #define LIB_WEBRTC_WIN_WMF_H264_FACTORY_H_
 
 #include <memory>
+#include <string>
 
 #include "api/video_codecs/video_encoder_factory.h"
 
@@ -15,6 +16,9 @@ namespace webrtc {
 // OpenH264 when no encoder works.
 std::unique_ptr<VideoEncoderFactory> CreateWmfH264EncoderFactory(
     std::unique_ptr<VideoEncoderFactory> builtin);
+
+// True when a hardware MFT opens; |name| gets its friendly name.
+bool ProbeHardwareH264(std::string* name);
 
 }  // namespace webrtc
 
