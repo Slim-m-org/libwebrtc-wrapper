@@ -10,6 +10,13 @@
 #include <string.h>
 
 #include "src/linux/nvenc/nvenc_session.h"
+#elif defined(LIBWEBRTC_WMF_H264)
+#include <string.h>
+
+#include <algorithm>
+#include <string>
+
+#include "src/win/wmf_h264/wmf_h264_factory.h"
 #endif
 
 namespace libwebrtc {
@@ -61,6 +68,14 @@ bool LibWebRTC::ProbeHardwareH264Encoder(char* name, int name_size) {
       libwebrtc_nvenc::NvencSession::Probe(&error)) {
     strncpy(name, "NVENC", name_size - 1);
     name[name_size - 1] = '\0';
+    return true;
+  }
+#elif defined(LIBWEBRTC_WMF_H264)
+  std::string found;
+  if (name && name_size > 0 && webrtc::ProbeHardwareH264(&found)) {
+    const size_t n = std::min<size_t>(found.size(), name_size - 1);
+    memcpy(name, found.data(), n);
+    name[n] = '\0';
     return true;
   }
 #endif

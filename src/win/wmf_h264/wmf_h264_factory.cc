@@ -339,14 +339,3 @@ bool ProbeHardwareH264(std::string* name) {
 }
 
 }  // namespace webrtc
-
-// Plain C export so the Flutter plugin can ask without the C++ wrapper types.
-extern "C" __declspec(dllexport) bool libwebrtc_probe_hardware_h264(
-    char* name, size_t capacity) {
-  std::string found;
-  if (!webrtc::ProbeHardwareH264(&found)) return false;
-  if (name && capacity > 0) {
-    strncpy_s(name, capacity, found.c_str(), _TRUNCATE);
-  }
-  return true;
-}
