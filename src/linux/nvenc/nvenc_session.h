@@ -24,8 +24,10 @@ class NvencSession {
   // True when libcuda and libnvidia-encode load and a tiny session opens.
   static bool Probe(std::string* error);
 
+  enum class Profile { kBaseline, kMain, kHigh };
+
   bool Open(int width, int height, int fps, uint32_t bitrate_bps,
-            uint32_t max_bitrate_bps, std::string* error);
+            uint32_t max_bitrate_bps, Profile profile, std::string* error);
   bool Encode(const uint8_t* y, int y_stride, const uint8_t* u, int u_stride,
               const uint8_t* v, int v_stride, bool force_idr,
               std::vector<uint8_t>* out, bool* is_key, std::string* error);

@@ -21,3 +21,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 #####################################################################################
+###################################################################################
+
+src/linux/nvenc/nvEncodeAPI.h is the NVIDIA Video Codec SDK encode API header as
+redistributed by FFmpeg's nv-codec-headers (tag n12.2.72.0), MIT license.
+Copyright (c) 2010-2024 NVIDIA Corporation. The license text is at the top of the file.
+https://github.com/FFmpeg/nv-codec-headers

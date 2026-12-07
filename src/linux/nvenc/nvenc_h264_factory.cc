@@ -14,6 +14,7 @@
 #include "api/environment/environment.h"
 #include "api/video/encoded_image.h"
 #include "api/video/video_frame.h"
+#include "api/video_codecs/h264_profile_level_id.h"
 #include "api/video_codecs/sdp_video_format.h"
 #include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_encoder.h"
@@ -37,6 +38,9 @@ bool HardwareH264Enabled() {
 
 class NvencH264Encoder : public VideoEncoder {
  public:
+  explicit NvencH264Encoder(libwebrtc_nvenc::NvencSession::Profile profile)
+      : profile_(profile) {}
+
   int InitEncode(const VideoCodec* codec_settings,
                  const Settings& settings) override {
     if (!codec_settings || codec_settings->codecType != kVideoCodecH264) {
@@ -52,7 +56,7 @@ class NvencH264Encoder : public VideoEncoder {
     max_bitrate_bps_ = codec_settings->maxBitrate * 1000;
     std::string error;
     if (!session_.Open(width_, height_, fps_, bitrate_bps_, max_bitrate_bps_,
-                       &error)) {
+                       profile_, &error)) {
       RTC_LOG(LS_WARNING) << "NVENC open failed: " << error;
       return WEBRTC_VIDEO_CODEC_ERROR;
     }
@@ -147,6 +151,7 @@ class NvencH264Encoder : public VideoEncoder {
   }
 
  private:
+  libwebrtc_nvenc::NvencSession::Profile profile_;
   libwebrtc_nvenc::NvencSession session_;
   EncodedImageCallback* callback_ = nullptr;
   H264BitstreamParser parser_;
@@ -162,6 +167,32 @@ class NvencH264Encoder : public VideoEncoder {
 };
 
 // One NVENC session per simulcast layer; the adapter splits the layers.
+libwebrtc_nvenc::NvencSession::Profile ProfileOf(const SdpVideoFormat& format) {
+  using Profile = libwebrtc_nvenc::NvencSession::Profile;
+  auto id = ParseSdpForH264ProfileLevelId(format.parameters);
+  if (!id) return Profile::kBaseline;
+  switch (id->profile) {
+    case H264Profile::kProfileHigh:
+    case H264Profile::kProfileConstrainedHigh:
+      return Profile::kHigh;
+    case H264Profile::kProfileMain:
+      return Profile::kMain;
+    default:
+      return Profile::kBaseline;
+  }
+}
+
+// The software encoder only speaks baseline, which any decoder of a higher
+// profile also reads.
+SdpVideoFormat BaselineLike(const SdpVideoFormat& format) {
+  if (ProfileOf(format) == libwebrtc_nvenc::NvencSession::Profile::kBaseline) {
+    return format;
+  }
+  SdpVideoFormat out = format;
+  out.parameters[kH264FmtpProfileLevelId] = "42e01f";
+  return out;
+}
+
 class NvencLayerFactory : public VideoEncoderFactory {
  public:
   explicit NvencLayerFactory(const VideoEncoderFactory* builtin)
@@ -170,18 +201,36 @@ class NvencLayerFactory : public VideoEncoderFactory {
     return builtin_->GetSupportedFormats();
   }
   std::unique_ptr<VideoEncoder> Create(const Environment&,
-                                       const SdpVideoFormat&) override {
-    return std::make_unique<NvencH264Encoder>();
+                                       const SdpVideoFormat& format) override {
+    return std::make_unique<NvencH264Encoder>(ProfileOf(format));
   }
 
  private:
   const VideoEncoderFactory* builtin_;
 };
 
+// Per-layer fallback to OpenH264 when a hardware session cannot be opened.
+class BaselineFallbackFactory : public VideoEncoderFactory {
+ public:
+  explicit BaselineFallbackFactory(VideoEncoderFactory* builtin)
+      : builtin_(builtin) {}
+  std::vector<SdpVideoFormat> GetSupportedFormats() const override {
+    return builtin_->GetSupportedFormats();
+  }
+  std::unique_ptr<VideoEncoder> Create(const Environment& env,
+                                       const SdpVideoFormat& format) override {
+    return builtin_->Create(env, BaselineLike(format));
+  }
+
+ private:
+  VideoEncoderFactory* builtin_;
+};
+
 class NvencH264EncoderFactory : public VideoEncoderFactory {
  public:
   explicit NvencH264EncoderFactory(std::unique_ptr<VideoEncoderFactory> builtin)
-      : builtin_(std::move(builtin)), layer_factory_(builtin_.get()) {
+      : builtin_(std::move(builtin)), layer_factory_(builtin_.get()),
+        fallback_factory_(builtin_.get()) {
     std::string error;
     available_ = HardwareH264Enabled() &&
                  libwebrtc_nvenc::NvencSession::Probe(&error);
@@ -194,35 +243,43 @@ class NvencH264EncoderFactory : public VideoEncoderFactory {
 
   std::unique_ptr<VideoEncoder> Create(const Environment& env,
                                        const SdpVideoFormat& format) override {
-    auto sw = builtin_->Create(env, format);
+    auto sw = builtin_->Create(env, BaselineLike(format));
     if (!available_ || !absl::EqualsIgnoreCase(format.name, kH264CodecName)) {
       return sw;
     }
     auto hw = std::make_unique<SimulcastEncoderAdapter>(
-        env, &layer_factory_, builtin_.get(), format);
+        env, &layer_factory_, &fallback_factory_, format);
     if (!sw) return hw;
     return CreateVideoEncoderSoftwareFallbackWrapper(env, std::move(sw),
                                                      std::move(hw), false);
   }
 
   std::vector<SdpVideoFormat> GetSupportedFormats() const override {
-    return builtin_->GetSupportedFormats();
+    auto formats = builtin_->GetSupportedFormats();
+    if (!available_) return formats;
+    for (const char* id : {"640c1f", "4d001f"}) {
+      formats.push_back(SdpVideoFormat(
+          kH264CodecName, {{kH264FmtpProfileLevelId, id},
+                           {kH264FmtpLevelAsymmetryAllowed, "1"},
+                           {kH264FmtpPacketizationMode, "1"}}));
+    }
+    return formats;
   }
 
   CodecSupport QueryCodecSupport(
       const SdpVideoFormat& format,
       std::optional<std::string> scalability_mode) const override {
-    CodecSupport support = builtin_->QueryCodecSupport(format, scalability_mode);
-    if (available_ && support.is_supported &&
-        absl::EqualsIgnoreCase(format.name, kH264CodecName)) {
-      support.is_power_efficient = true;
+    if (available_ && absl::EqualsIgnoreCase(format.name, kH264CodecName)) {
+      return {.is_supported = scalability_mode.value_or("L1T1") == "L1T1",
+              .is_power_efficient = true};
     }
-    return support;
+    return builtin_->QueryCodecSupport(format, scalability_mode);
   }
 
  private:
   std::unique_ptr<VideoEncoderFactory> builtin_;
   NvencLayerFactory layer_factory_;
+  BaselineFallbackFactory fallback_factory_;
   bool available_ = false;
 };
 

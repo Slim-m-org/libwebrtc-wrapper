@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64]
+        arch: [x64, arm64]
         profile:
           - ${{ github.event.inputs.configuration || 'release' }}
     name: Build libwebrtc.so for Linux (${{ matrix.arch }}-${{ matrix.profile }})

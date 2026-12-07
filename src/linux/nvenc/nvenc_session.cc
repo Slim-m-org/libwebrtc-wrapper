@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 
 #include "src/linux/nvenc/nvEncodeAPI.h"
@@ -100,6 +101,10 @@ class CtxScope {
   bool ok_;
 };
 
+// The driver tears down 10 or more live sessions unreliably, so stay below it.
+constexpr int kMaxLiveSessions = 8;
+std::atomic<int> g_live_sessions{0};
+
 }  // namespace
 
 struct NvencState {
@@ -129,7 +134,8 @@ bool NvencSession::Probe(std::string* error) {
   static std::string probe_error;
   std::call_once(once, [] {
     NvencSession s;
-    result = s.Open(256, 256, 30, 500000, 500000, &probe_error);
+    result = s.Open(256, 256, 30, 500000, 500000, Profile::kBaseline,
+                    &probe_error);
     s.Close();
   });
   if (!result && error) *error = probe_error;
@@ -137,11 +143,16 @@ bool NvencSession::Probe(std::string* error) {
 }
 
 bool NvencSession::Open(int width, int height, int fps, uint32_t bitrate_bps,
-                        uint32_t max_bitrate_bps, std::string* error) {
+                        uint32_t max_bitrate_bps, Profile profile,
+                        std::string* error) {
   Close();
   const Drivers& d = LoadDrivers();
   if (!d.ok) {
     *error = d.error;
+    return false;
+  }
+  if (g_live_sessions.load() >= kMaxLiveSessions) {
+    *error = "too many NVENC sessions";
     return false;
   }
   NvencState* s = state_;
@@ -195,13 +206,17 @@ bool NvencSession::Open(int width, int height, int fps, uint32_t bitrate_bps,
   }
   s->config = preset.presetCfg;
   s->config.version = NV_ENC_CONFIG_VER;
-  s->config.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
+  s->config.profileGUID = profile == Profile::kHigh
+                              ? NV_ENC_H264_PROFILE_HIGH_GUID
+                              : profile == Profile::kMain
+                                    ? NV_ENC_H264_PROFILE_MAIN_GUID
+                                    : NV_ENC_H264_PROFILE_BASELINE_GUID;
   s->config.gopLength = NVENC_INFINITE_GOPLENGTH;
   s->config.frameIntervalP = 1;
   s->config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
   s->config.rcParams.averageBitRate = bitrate_bps;
   s->config.rcParams.maxBitRate = std::max(bitrate_bps, max_bitrate_bps);
-  s->config.rcParams.vbvBufferSize = std::max<uint32_t>(bitrate_bps / std::max(fps, 1), 1);
+  s->config.rcParams.vbvBufferSize = std::max<uint32_t>(bitrate_bps / std::max(fps, 1) * 3, 1);
   s->config.rcParams.vbvInitialDelay = s->config.rcParams.vbvBufferSize;
   auto& h264 = s->config.encodeCodecConfig.h264Config;
   h264.repeatSPSPPS = 1;
@@ -210,6 +225,9 @@ bool NvencSession::Open(int width, int height, int fps, uint32_t bitrate_bps,
   h264.sliceMode = 0;
   h264.sliceModeData = 0;
   h264.maxNumRefFrames = 1;
+  h264.entropyCodingMode = profile == Profile::kBaseline
+                               ? NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC
+                               : NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
 
   if (api.nvEncInitializeEncoder(s->encoder, &s->init) != NV_ENC_SUCCESS) {
     *error = "nvEncInitializeEncoder failed";
@@ -241,6 +259,7 @@ bool NvencSession::Open(int width, int height, int fps, uint32_t bitrate_bps,
   }
   s->output = out.bitstreamBuffer;
   s->opened = true;
+  ++g_live_sessions;
   return true;
 }
 
@@ -320,7 +339,7 @@ bool NvencSession::SetRates(uint32_t bitrate_bps, uint32_t max_bitrate_bps,
   CtxScope scope(d, s->cuda_ctx);
   s->config.rcParams.averageBitRate = bitrate_bps;
   s->config.rcParams.maxBitRate = std::max(bitrate_bps, max_bitrate_bps);
-  s->config.rcParams.vbvBufferSize = std::max<uint32_t>(bitrate_bps / std::max(fps, 1), 1);
+  s->config.rcParams.vbvBufferSize = std::max<uint32_t>(bitrate_bps / std::max(fps, 1) * 3, 1);
   s->config.rcParams.vbvInitialDelay = s->config.rcParams.vbvBufferSize;
   s->init.frameRateNum = fps;
   s->init.frameRateDen = 1;
@@ -341,6 +360,12 @@ void NvencSession::Close() {
   if (!d.ok) return;
   if (s->encoder) {
     CtxScope scope(d, s->cuda_ctx);
+    if (s->opened) {
+      NV_ENC_PIC_PARAMS eos = {};
+      eos.version = NV_ENC_PIC_PARAMS_VER;
+      eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+      d.api.nvEncEncodePicture(s->encoder, &eos);
+    }
     if (s->output) d.api.nvEncDestroyBitstreamBuffer(s->encoder, s->output);
     if (s->input) d.api.nvEncDestroyInputBuffer(s->encoder, s->input);
     d.api.nvEncDestroyEncoder(s->encoder);
@@ -350,6 +375,7 @@ void NvencSession::Close() {
   s->output = nullptr;
   s->input = nullptr;
   s->cuda_ctx = nullptr;
+  if (s->opened) --g_live_sessions;
   s->opened = false;
   s->frame_index = 0;
 }
