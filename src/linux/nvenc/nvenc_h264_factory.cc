@@ -20,6 +20,7 @@
 #include "api/video_codecs/video_encoder_software_fallback_wrapper.h"
 #include "common_video/h264/h264_bitstream_parser.h"
 #include "media/base/media_constants.h"
+#include "media/engine/simulcast_encoder_adapter.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "rtc_base/logging.h"
@@ -160,10 +161,27 @@ class NvencH264Encoder : public VideoEncoder {
   bool force_idr_ = false;
 };
 
+// One NVENC session per simulcast layer; the adapter splits the layers.
+class NvencLayerFactory : public VideoEncoderFactory {
+ public:
+  explicit NvencLayerFactory(const VideoEncoderFactory* builtin)
+      : builtin_(builtin) {}
+  std::vector<SdpVideoFormat> GetSupportedFormats() const override {
+    return builtin_->GetSupportedFormats();
+  }
+  std::unique_ptr<VideoEncoder> Create(const Environment&,
+                                       const SdpVideoFormat&) override {
+    return std::make_unique<NvencH264Encoder>();
+  }
+
+ private:
+  const VideoEncoderFactory* builtin_;
+};
+
 class NvencH264EncoderFactory : public VideoEncoderFactory {
  public:
   explicit NvencH264EncoderFactory(std::unique_ptr<VideoEncoderFactory> builtin)
-      : builtin_(std::move(builtin)) {
+      : builtin_(std::move(builtin)), layer_factory_(builtin_.get()) {
     std::string error;
     available_ = HardwareH264Enabled() &&
                  libwebrtc_nvenc::NvencSession::Probe(&error);
@@ -180,7 +198,8 @@ class NvencH264EncoderFactory : public VideoEncoderFactory {
     if (!available_ || !absl::EqualsIgnoreCase(format.name, kH264CodecName)) {
       return sw;
     }
-    auto hw = std::make_unique<NvencH264Encoder>();
+    auto hw = std::make_unique<SimulcastEncoderAdapter>(
+        env, &layer_factory_, builtin_.get(), format);
     if (!sw) return hw;
     return CreateVideoEncoderSoftwareFallbackWrapper(env, std::move(sw),
                                                      std::move(hw), false);
@@ -203,6 +222,7 @@ class NvencH264EncoderFactory : public VideoEncoderFactory {
 
  private:
   std::unique_ptr<VideoEncoderFactory> builtin_;
+  NvencLayerFactory layer_factory_;
   bool available_ = false;
 };
 
