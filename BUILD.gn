@@ -213,6 +213,19 @@ rtc_shared_library("libwebrtc") {
     ]
   }
 
+  # NVENC H.264 on Linux x64, loaded from the driver at runtime
+  if (is_linux && target_cpu == "x64") {
+    sources += [
+      "src/linux/nvenc/nvEncodeAPI.h",
+      "src/linux/nvenc/nvenc_h264_factory.cc",
+      "src/linux/nvenc/nvenc_h264_factory.h",
+      "src/linux/nvenc/nvenc_session.cc",
+      "src/linux/nvenc/nvenc_session.h",
+    ]
+    defines += [ "LIBWEBRTC_NVENC" ]
+    libs += [ "dl" ]
+  }
+
   # WMF H.265 support (Windows without Intel Media SDK)
   if (is_win && !libwebrtc_intel_media_sdk && rtc_use_h265) {
     sources += [
