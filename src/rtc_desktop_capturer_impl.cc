@@ -17,18 +17,12 @@
 #include "rtc_desktop_capturer_impl.h"
 
 #include <algorithm>
-<<<<<<< HEAD
 #include <memory>
 
 #include "api/sequence_checker.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
-=======
-
-#include "api/sequence_checker.h"
-#include "rtc_base/checks.h"
 #include "rtc_base/time_utils.h"
->>>>>>> a042d6c (fix: subtract capture time from the desktop capture wait)
 #include "third_party/libyuv/include/libyuv.h"
 #ifdef WEBRTC_WIN
 #include "modules/desktop_capture/win/window_capture_utils.h"
