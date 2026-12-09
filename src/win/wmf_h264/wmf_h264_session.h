@@ -17,6 +17,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -57,12 +58,19 @@ class WmfH264Session {
               bool force_key, std::vector<Packet>* out, std::string* error);
   bool SetRates(uint32_t bitrate_bps, uint32_t fps);
 
+  // Tells Close() that the MFT stopped answering, so it is released without
+  // the FLUSH / END_OF_STREAM round trips that could block on it.
+  void MarkUnresponsive() { unresponsive_ = true; }
+
  private:
   bool OpenWith(IMFActivate* activate, int width, int height, uint32_t fps,
                 uint32_t bitrate_bps, Profile profile, std::string* error);
   bool ConfigureTypes(int width, int height, uint32_t fps, uint32_t bitrate_bps,
                       Profile profile, std::string* error);
-  void ConfigureCodecApi(uint32_t bitrate_bps, uint32_t fps);
+  void ConfigureCodecApi(uint32_t bitrate_bps, uint32_t fps,
+                         const char* phase);
+  void NoteCodecApi(const char* name, HRESULT hr, const char* phase);
+  void LogSummary() const;
   void CaptureSequenceHeader();
   HRESULT PumpEvent(std::vector<Packet>* out);
   HRESULT ProcessOutputOnce(std::vector<Packet>* out);
@@ -70,8 +78,8 @@ class WmfH264Session {
                std::string* error);
   bool WaitForInputRequest(std::vector<Packet>* out, std::string* error);
   void ResetEncoder();
-  bool SetU32(const GUID& key, ULONG value);
-  bool SetBool(const GUID& key, bool value);
+  HRESULT SetU32(const GUID& key, ULONG value);
+  HRESULT SetBool(const GUID& key, bool value);
 
   Microsoft::WRL::ComPtr<IMFTransform> encoder_;
   Microsoft::WRL::ComPtr<IMFMediaEventGenerator> events_;
@@ -87,6 +95,13 @@ class WmfH264Session {
   bool async_ = false;
   bool hardware_ = false;
   bool streaming_ = false;
+  bool unresponsive_ = false;
+  int64_t frames_in_ = 0;
+  int64_t packets_out_ = 0;
+  int64_t keyframes_ = 0;
+  ULONGLONG first_input_tick_ = 0;
+  DWORD com_thread_id_ = 0;
+  std::set<std::string> codec_api_failed_;
   bool mf_started_ = false;
   bool com_started_ = false;
 };

@@ -26,6 +26,9 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr int kInputWaitMs = 250;
+// Once an input request timed out, later frames fail fast instead of paying
+// the full wait on the encoder queue every time.
+constexpr int kInputWaitAfterTimeoutMs = 20;
 constexpr int kOutputWaitMs = 12;
 constexpr int kProbeSize = 256;
 
@@ -91,22 +94,22 @@ void ScanNals(const uint8_t* data, size_t size, bool* has_idr, bool* has_sps) {
 
 }  // namespace
 
-bool WmfH264Session::SetU32(const GUID& key, ULONG value) {
-  if (!codec_api_) return false;
+HRESULT WmfH264Session::SetU32(const GUID& key, ULONG value) {
+  if (!codec_api_) return E_NOINTERFACE;
   VARIANT var;
   VariantInit(&var);
   var.vt = VT_UI4;
   var.ulVal = value;
-  return SUCCEEDED(codec_api_->SetValue(&key, &var));
+  return codec_api_->SetValue(&key, &var);
 }
 
-bool WmfH264Session::SetBool(const GUID& key, bool value) {
-  if (!codec_api_) return false;
+HRESULT WmfH264Session::SetBool(const GUID& key, bool value) {
+  if (!codec_api_) return E_NOINTERFACE;
   VARIANT var;
   VariantInit(&var);
   var.vt = VT_BOOL;
   var.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
-  return SUCCEEDED(codec_api_->SetValue(&key, &var));
+  return codec_api_->SetValue(&key, &var);
 }
 
 bool WmfH264Session::Probe(bool allow_software, std::string* name,
@@ -124,8 +127,14 @@ bool WmfH264Session::Open(int width, int height, uint32_t fps,
                           uint32_t bitrate_bps, Profile profile,
                           bool allow_software, std::string* error) {
   Close();
+  if (width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0) {
+    SetError(error, "frame size " + std::to_string(width) + "x" +
+                        std::to_string(height) + " is not even");
+    return false;
+  }
   HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   com_started_ = SUCCEEDED(com);
+  com_thread_id_ = GetCurrentThreadId();
   if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
     SetError(error, "CoInitializeEx " + HrStr(com));
     return false;
@@ -166,12 +175,16 @@ bool WmfH264Session::Open(int width, int height, uint32_t fps,
 }
 
 void WmfH264Session::ResetEncoder() {
-  if (encoder_ && streaming_) {
+  // These are blocking calls into the MFT and cannot be bounded from here, so
+  // an MFT known to be wedged is released without them.
+  if (encoder_ && streaming_ && !unresponsive_) {
     encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
   }
   streaming_ = false;
+  unresponsive_ = false;
+  codec_api_failed_.clear();
   codec_api_.Reset();
   events_.Reset();
   encoder_.Reset();
@@ -181,7 +194,15 @@ void WmfH264Session::ResetEncoder() {
   hardware_ = false;
 }
 
+void WmfH264Session::LogSummary() const {
+  RTC_LOG(LS_INFO) << "WMF H.264 session closed: " << name_
+                   << " frames_in=" << frames_in_
+                   << " packets_out=" << packets_out_
+                   << " keyframes=" << keyframes_;
+}
+
 void WmfH264Session::Close() {
+  if (encoder_) LogSummary();
   ResetEncoder();
   name_.clear();
   if (mf_started_) {
@@ -189,7 +210,13 @@ void WmfH264Session::Close() {
     mf_started_ = false;
   }
   if (com_started_) {
-    CoUninitialize();
+    // CoUninitialize balances only the thread that called CoInitializeEx.
+    if (GetCurrentThreadId() == com_thread_id_) {
+      CoUninitialize();
+    } else {
+      RTC_LOG(LS_WARNING) << "WMF H.264 session closed on another thread "
+                             "than it opened on; COM stays initialized there.";
+    }
     com_started_ = false;
   }
 }
@@ -199,6 +226,10 @@ bool WmfH264Session::OpenWith(IMFActivate* activate, int width, int height,
                               Profile profile, std::string* error) {
   ResetEncoder();
   name_ = FriendlyName(activate);
+  frames_in_ = 0;
+  packets_out_ = 0;
+  keyframes_ = 0;
+  first_input_tick_ = 0;
   HRESULT hr = activate->ActivateObject(IID_PPV_ARGS(&encoder_));
   if (FAILED(hr)) {
     SetError(error, "ActivateObject " + HrStr(hr));
@@ -223,17 +254,28 @@ bool WmfH264Session::OpenWith(IMFActivate* activate, int width, int height,
         return false;
       }
     }
-    attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+    hr = attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+    if (FAILED(hr)) {
+      RTC_LOG(LS_WARNING) << "WMF H.264 " << name_
+                          << " rejected MF_LOW_LATENCY: " << HrStr(hr);
+    }
   }
-  encoder_.As(&codec_api_);
+  hr = encoder_.As(&codec_api_);
+  if (FAILED(hr)) {
+    RTC_LOG(LS_WARNING) << "WMF H.264 " << name_
+                        << " has no ICodecAPI: " << HrStr(hr);
+  }
   width_ = width;
   height_ = height;
   fps_ = std::max<uint32_t>(fps, 1);
+  // Vendor MFTs may ignore or reject these once the media types are set, as
+  // Chromium's encoder accelerator also sets them first.
+  ConfigureCodecApi(bitrate_bps, fps_, "before types");
   if (!ConfigureTypes(width, height, fps_, bitrate_bps, profile, error)) {
     ResetEncoder();
     return false;
   }
-  ConfigureCodecApi(bitrate_bps, fps_);
+  ConfigureCodecApi(bitrate_bps, fps_, "after types");
   encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
   hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
   if (SUCCEEDED(hr)) {
@@ -246,6 +288,14 @@ bool WmfH264Session::OpenWith(IMFActivate* activate, int width, int height,
   }
   streaming_ = true;
   CaptureSequenceHeader();
+  MFT_OUTPUT_STREAM_INFO out_info = {};
+  bool provides =
+      SUCCEEDED(encoder_->GetOutputStreamInfo(output_id_, &out_info)) &&
+      (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+  RTC_LOG(LS_INFO) << "WMF H.264 " << name_ << " mode="
+                   << (async_ ? "async" : "sync")
+                   << " provides_samples=" << provides
+                   << " sequence_header_bytes=" << header_.size();
   return true;
 }
 
@@ -308,14 +358,29 @@ bool WmfH264Session::ConfigureTypes(int width, int height, uint32_t fps,
   return true;
 }
 
+void WmfH264Session::NoteCodecApi(const char* name, HRESULT hr,
+                                  const char* phase) {
+  if (SUCCEEDED(hr) || !codec_api_failed_.insert(name).second) return;
+  RTC_LOG(LS_WARNING) << "WMF H.264 " << name_ << " rejected codec api "
+                      << name << " " << phase << ": " << HrStr(hr);
+}
+
 // Every value is best effort: an MFT that lacks one still encodes.
-void WmfH264Session::ConfigureCodecApi(uint32_t bitrate_bps, uint32_t fps) {
-  SetBool(CODECAPI_AVLowLatencyMode, true);
-  SetBool(CODECAPI_AVEncCommonRealTime, true);
-  SetU32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
-  SetU32(CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
-  SetU32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-  SetU32(CODECAPI_AVEncMPVGOPSize, fps * 120);
+void WmfH264Session::ConfigureCodecApi(uint32_t bitrate_bps, uint32_t fps,
+                                       const char* phase) {
+  NoteCodecApi("LowLatencyMode", SetBool(CODECAPI_AVLowLatencyMode, true),
+               phase);
+  NoteCodecApi("CommonRealTime", SetBool(CODECAPI_AVEncCommonRealTime, true),
+               phase);
+  NoteCodecApi("RateControlMode",
+               SetU32(CODECAPI_AVEncCommonRateControlMode,
+                      eAVEncCommonRateControlMode_CBR),
+               phase);
+  NoteCodecApi("MeanBitRate",
+               SetU32(CODECAPI_AVEncCommonMeanBitRate, bitrate_bps), phase);
+  NoteCodecApi("BPictureCount",
+               SetU32(CODECAPI_AVEncMPVDefaultBPictureCount, 0), phase);
+  NoteCodecApi("GOPSize", SetU32(CODECAPI_AVEncMPVGOPSize, fps * 120), phase);
 }
 
 void WmfH264Session::CaptureSequenceHeader() {
@@ -338,7 +403,9 @@ void WmfH264Session::CaptureSequenceHeader() {
 bool WmfH264Session::SetRates(uint32_t bitrate_bps, uint32_t fps) {
   if (!encoder_ || bitrate_bps == 0) return false;
   fps_ = std::max<uint32_t>(fps, 1);
-  return SetU32(CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
+  HRESULT hr = SetU32(CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
+  NoteCodecApi("MeanBitRate", hr, "on rate change");
+  return SUCCEEDED(hr);
 }
 
 HRESULT WmfH264Session::ProcessOutputOnce(std::vector<Packet>* out) {
@@ -367,11 +434,17 @@ HRESULT WmfH264Session::ProcessOutputOnce(std::vector<Packet>* out) {
   ComPtr<IMFCollection> events;
   events.Attach(data.pEvents);
   if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+    // Failing here, not returning S_OK, keeps callers that loop on S_OK from
+    // spinning on a stream change that never resolves.
     ComPtr<IMFMediaType> type;
-    if (SUCCEEDED(encoder_->GetOutputAvailableType(output_id_, 0, &type))) {
-      encoder_->SetOutputType(output_id_, type.Get(), 0);
-      CaptureSequenceHeader();
+    hr = encoder_->GetOutputAvailableType(output_id_, 0, &type);
+    if (SUCCEEDED(hr)) hr = encoder_->SetOutputType(output_id_, type.Get(), 0);
+    if (FAILED(hr)) {
+      RTC_LOG(LS_WARNING) << "WMF H.264 " << name_
+                          << " stream change failed: " << HrStr(hr);
+      return hr;
     }
+    CaptureSequenceHeader();
     return S_OK;
   }
   if (FAILED(hr)) return hr;
@@ -398,7 +471,14 @@ HRESULT WmfH264Session::ProcessOutputOnce(std::vector<Packet>* out) {
   LONGLONG time = 0;
   sample->GetSampleTime(&time);
   packet.pts = time;
-  if (length > 0) out->push_back(std::move(packet));
+  if (length == 0) return S_OK;
+  if (packets_out_++ == 0) {
+    RTC_LOG(LS_INFO) << "WMF H.264 " << name_ << " first packet "
+                     << (GetTickCount64() - first_input_tick_) << " ms after "
+                     << frames_in_ << " frames in, key=" << has_idr;
+  }
+  if (has_idr) ++keyframes_;
+  out->push_back(std::move(packet));
   return S_OK;
 }
 
@@ -412,6 +492,7 @@ HRESULT WmfH264Session::PumpEvent(std::vector<Packet>* out) {
   switch (type) {
     case METransformNeedInput:
       ++pending_inputs_;
+      unresponsive_ = false;
       return S_OK;
     case METransformHaveOutput:
       hr = ProcessOutputOnce(out);
@@ -419,6 +500,7 @@ HRESULT WmfH264Session::PumpEvent(std::vector<Packet>* out) {
     case MEError: {
       HRESULT status = E_FAIL;
       event->GetStatus(&status);
+      unresponsive_ = true;
       return FAILED(status) ? status : E_FAIL;
     }
     default:
@@ -447,11 +529,18 @@ bool WmfH264Session::PollFor(int timeout_ms, bool want_packet,
 
 bool WmfH264Session::WaitForInputRequest(std::vector<Packet>* out,
                                          std::string* error) {
-  ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(kInputWaitMs);
+  const int wait_ms = unresponsive_ ? kInputWaitAfterTimeoutMs : kInputWaitMs;
+  ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(wait_ms);
   while (pending_inputs_ == 0) {
     HRESULT hr = PumpEvent(out);
     if (hr == MF_E_NO_EVENTS_AVAILABLE) {
       if (GetTickCount64() >= deadline) {
+        if (!unresponsive_) {
+          RTC_LOG(LS_WARNING) << "WMF H.264 " << name_
+                              << " did not ask for input within " << wait_ms
+                              << " ms; further waits are shortened.";
+        }
+        unresponsive_ = true;
         SetError(error, "MFT never asked for input");
         return false;
       }
@@ -475,7 +564,10 @@ bool WmfH264Session::Encode(const webrtc::I420BufferInterface& frame,
     SetError(error, "frame size changed");
     return false;
   }
-  if (force_key) SetU32(CODECAPI_AVEncVideoForceKeyFrame, 1);
+  if (force_key) {
+    NoteCodecApi("ForceKeyFrame", SetU32(CODECAPI_AVEncVideoForceKeyFrame, 1),
+                 "on encode");
+  }
   if (async_ && !WaitForInputRequest(out, error)) return false;
 
   const DWORD nv12_size = static_cast<DWORD>(width_ * height_ * 3 / 2);
@@ -518,6 +610,7 @@ bool WmfH264Session::Encode(const webrtc::I420BufferInterface& frame,
     return false;
   }
 
+  if (frames_in_++ == 0) first_input_tick_ = GetTickCount64();
   if (async_) {
     --pending_inputs_;
     return PollFor(kOutputWaitMs, /*want_packet=*/true, out, error);
