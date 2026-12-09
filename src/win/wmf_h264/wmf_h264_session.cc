@@ -10,6 +10,7 @@
 #include "rtc_base/logging.h"
 #include "rtc_base/string_utils.h"
 #include "third_party/libyuv/include/libyuv/convert.h"
+#include "src/win/wmf_h264/wmf_h264_health.h"
 #include "third_party/libyuv/include/libyuv/convert_from.h"
 
 #pragma comment(lib, "mfplat.lib")
@@ -30,7 +31,12 @@ constexpr int kInputWaitMs = 250;
 // the full wait on the encoder queue every time.
 constexpr int kInputWaitAfterTimeoutMs = 20;
 constexpr int kOutputWaitMs = 12;
-constexpr int kProbeSize = 256;
+// Not a multiple of 16 in height, like the 960x540 simulcast layer.
+constexpr int kProbeWidth = 640;
+constexpr int kProbeHeight = 360;
+constexpr int kProbeMaxFrames = 30;
+constexpr int kProbeBudgetMs = 1500;
+constexpr int kProbeDrainMs = 100;
 
 std::string HrStr(HRESULT hr) {
   char buf[16];
@@ -115,12 +121,51 @@ HRESULT WmfH264Session::SetBool(const GUID& key, bool value) {
 bool WmfH264Session::Probe(bool allow_software, std::string* name,
                            std::string* error) {
   WmfH264Session session;
-  if (!session.Open(kProbeSize, kProbeSize, 30, 500000, Profile::kBaseline,
+  if (!session.Open(kProbeWidth, kProbeHeight, 30, 1000000, Profile::kBaseline,
                     allow_software, error)) {
     return false;
   }
   if (name) *name = session.name();
-  return true;
+  return session.SelfTest(error);
+}
+
+bool WmfH264Session::SelfTest(std::string* error) {
+  auto frame = webrtc::I420Buffer::Create(width_, height_);
+  const int64_t frame_100ns = static_cast<int64_t>(10000000.0 / fps_);
+  const ULONGLONG start = GetTickCount64();
+  std::vector<Packet> packets;
+  bool got_key = false;
+  int fed = 0;
+  for (; fed < kProbeMaxFrames && !got_key; ++fed) {
+    FillMovingGradient(frame->MutableDataY(), frame->StrideY(),
+                       frame->MutableDataU(), frame->StrideU(),
+                       frame->MutableDataV(), frame->StrideV(), width_,
+                       height_, fed);
+    std::string encode_error;
+    if (!Encode(*frame, fed * frame_100ns, fed == 0, &packets, &encode_error)) {
+      SetError(error, name_ + " probe failed on frame " + std::to_string(fed) +
+                          ": " + encode_error);
+      return false;
+    }
+    for (const Packet& packet : packets) got_key |= packet.key;
+    if (GetTickCount64() - start >= static_cast<ULONGLONG>(kProbeBudgetMs)) {
+      ++fed;
+      break;
+    }
+  }
+  if (!got_key && async_) {
+    std::string drain_error;
+    PollFor(kProbeDrainMs, /*want_packet=*/true, &packets, &drain_error);
+    for (const Packet& packet : packets) got_key |= packet.key;
+  }
+  if (!got_key) {
+    unresponsive_ = true;
+    SetError(error, name_ + " probe produced no keyframe after " +
+                        std::to_string(fed) + " frames in " +
+                        std::to_string(GetTickCount64() - start) + " ms (" +
+                        std::to_string(packets_out_) + " packets)");
+  }
+  return got_key;
 }
 
 bool WmfH264Session::Open(int width, int height, uint32_t fps,
