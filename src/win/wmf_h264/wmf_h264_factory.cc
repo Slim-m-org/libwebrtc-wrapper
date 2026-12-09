@@ -28,12 +28,15 @@
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/time_utils.h"
+#include "src/win/wmf_h264/wmf_h264_health.h"
 #include "src/win/wmf_h264/wmf_h264_session.h"
 
 namespace webrtc {
 
 namespace {
 
+using libwebrtc_wmf_h264::EncodeHealth;
 using libwebrtc_wmf_h264::Profile;
 using libwebrtc_wmf_h264::WmfH264Session;
 
@@ -64,6 +67,8 @@ class WmfH264Encoder : public VideoEncoder {
     }
     session_.Close();
     timings_.clear();
+    health_.Reset();
+    fallback_requested_ = false;
     width_ = codec_settings->width;
     height_ = codec_settings->height;
     fps_ = std::max<uint32_t>(codec_settings->maxFramerate, 1);
@@ -94,6 +99,7 @@ class WmfH264Encoder : public VideoEncoder {
 
   int32_t Encode(const VideoFrame& frame,
                  const std::vector<VideoFrameType>* frame_types) override {
+    if (fallback_requested_) return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
     if (!session_.is_open() || !callback_) {
       return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
     }
@@ -126,11 +132,15 @@ class WmfH264Encoder : public VideoEncoder {
     std::string error;
     if (!session_.Encode(*i420, pts, force_key, &packets, &error)) {
       RTC_LOG(LS_ERROR) << "WMF H.264 encode failed: " << error;
-      return WEBRTC_VIDEO_CODEC_ERROR;
+      timings_.erase(pts);
+      health_.OnFailure();
+      return CheckHealth(error, WEBRTC_VIDEO_CODEC_ERROR);
     }
     first_frame_ = false;
+    health_.OnFrameAccepted(TimeMillis());
+    health_.OnPackets(static_cast<int>(packets.size()), TimeMillis());
     for (const auto& packet : packets) Deliver(packet);
-    return WEBRTC_VIDEO_CODEC_OK;
+    return CheckHealth(std::string(), WEBRTC_VIDEO_CODEC_OK);
   }
 
   void SetRates(const RateControlParameters& parameters) override {
@@ -164,6 +174,20 @@ class WmfH264Encoder : public VideoEncoder {
     int64_t ntp_time_ms = 0;
     std::optional<ColorSpace> color_space;
   };
+
+  // The software fallback wrapper only switches over on this return code.
+  int CheckHealth(const std::string& last_error, int otherwise) {
+    std::string reason = health_.Verdict(TimeMillis());
+    if (reason.empty()) return otherwise;
+    std::string detail =
+        last_error.empty() ? "" : "; last error: " + last_error;
+    RTC_LOG(LS_ERROR) << "WMF H.264 encoder " << session_.name()
+                      << " is not usable, asking for the software encoder: "
+                      << reason << detail;
+    fallback_requested_ = true;
+    session_.MarkUnresponsive();
+    return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+  }
 
   void Deliver(const WmfH264Session::Packet& packet) {
     Timing timing;
@@ -202,6 +226,8 @@ class WmfH264Encoder : public VideoEncoder {
   EncodedImageCallback* callback_ = nullptr;
   H264BitstreamParser parser_;
   std::map<int64_t, Timing> timings_;
+  EncodeHealth health_;
+  bool fallback_requested_ = false;
   int width_ = 0;
   int height_ = 0;
   uint32_t fps_ = 30;
