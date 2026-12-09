@@ -259,6 +259,7 @@ rtc_shared_library("libwebrtc") {
     sources += [
       "src/win/wmf_h264/wmf_h264_factory.cc",
       "src/win/wmf_h264/wmf_h264_factory.h",
+      "src/win/wmf_h264/wmf_h264_health.h",
       "src/win/wmf_h264/wmf_h264_session.cc",
       "src/win/wmf_h264/wmf_h264_session.h",
     ]
@@ -365,7 +366,11 @@ rtc_test("libwebrtc_cpp_api_unittests") {
      "test/peerconnection_factory.test.cc",
      "test/rtp_parameters.test.cc",
      "test/video_processor.test.cc",
+     "test/wmf_h264_health.test.cc",
   ]
+
+  # The WMF health helper is header-only and platform neutral.
+  include_dirs = [ "." ]
 
   if (is_clang) {
     # See the comment in the "libwebrtc" target above.
