@@ -332,6 +332,7 @@ rtc_shared_library("libwebrtc") {
       "src/internal/jpeg_util.h",
       "src/rtc_desktop_capturer_impl.cc",
       "src/rtc_desktop_capturer_impl.h",
+      "src/capture_region.h",
       "src/rtc_desktop_device_impl.cc",
       "src/rtc_desktop_device_impl.h",
       "src/rtc_desktop_media_list_impl.cc",
@@ -362,6 +363,7 @@ rtc_test("libwebrtc_cpp_api_unittests") {
   testonly = true
 
   sources = [
+     "test/capture_region.test.cc",
      "test/field_trials.test.cc",
      "test/peerconnection_factory.test.cc",
      "test/rtp_parameters.test.cc",
@@ -369,7 +371,7 @@ rtc_test("libwebrtc_cpp_api_unittests") {
      "test/wmf_h264_health.test.cc",
   ]
 
-  # The WMF health helper is header-only and platform neutral.
+  # The WMF health and capture region helpers are header-only and platform neutral.
   include_dirs = [ "." ]
 
   if (is_clang) {

@@ -16,6 +16,7 @@
 
 #include "rtc_desktop_media_list_impl.h"
 
+#include "src/capture_region.h"
 #include "internal/jpeg_util.h"
 #include "rtc_base/checks.h"
 #include "third_party/libyuv/include/libyuv.h"
@@ -198,34 +199,29 @@ void MediaSourceImpl::SaveCaptureResult(
     return;
   }
 
-  int width = frame->size().width();
-  int height = frame->size().height();
-#ifdef WEBRTC_WIN
-  webrtc::DesktopRect rect_ = webrtc::DesktopRect::MakeWH(width, height);
-
-  if (type_ != kScreen) {
-    webrtc::GetWindowRect(reinterpret_cast<HWND>(source_id()), &rect_);
+  // The thumbnail is the whole frame at its own size and stride.
+  const libwebrtc_capture::CaptureRegion region =
+      libwebrtc_capture::ComputeCaptureRegion(
+          frame->size().width(), frame->size().height(), 0, 0, 0, 0);
+  if (region.Empty() || !frame->data() ||
+      !libwebrtc_capture::StrideFitsRegion(
+          frame->stride(), region, webrtc::DesktopFrame::kBytesPerPixel)) {
+    return;
   }
-
+#ifdef WEBRTC_WIN
   __try
 #endif
   {
-
-    if (!i420_buffer_ || !i420_buffer_.get() ||
-        i420_buffer_->width() * i420_buffer_->height() != width * height) {
-      i420_buffer_ = webrtc::I420Buffer::Create(width, height);
+    if (!i420_buffer_ || i420_buffer_->width() != region.width ||
+        i420_buffer_->height() != region.height) {
+      i420_buffer_ = webrtc::I420Buffer::Create(region.width, region.height);
     }
 
-    libyuv::ConvertToI420(frame->data(), 0, i420_buffer_->MutableDataY(),
-                          i420_buffer_->StrideY(), i420_buffer_->MutableDataU(),
-                          i420_buffer_->StrideU(), i420_buffer_->MutableDataV(),
-                          i420_buffer_->StrideV(), 0, 0,
-#ifdef WEBRTC_WIN
-                          rect_.width(), rect_.height(),
-#else
-                          width, height,
-#endif
-                          width, height, libyuv::kRotate0, libyuv::FOURCC_ARGB);
+    libyuv::ARGBToI420(frame->data(), frame->stride(),
+                       i420_buffer_->MutableDataY(), i420_buffer_->StrideY(),
+                       i420_buffer_->MutableDataU(), i420_buffer_->StrideU(),
+                       i420_buffer_->MutableDataV(), i420_buffer_->StrideV(),
+                       region.width, region.height);
 
     webrtc::VideoFrame input_frame(i420_buffer_, 0, 0,
                                    webrtc::kVideoRotation_0);
