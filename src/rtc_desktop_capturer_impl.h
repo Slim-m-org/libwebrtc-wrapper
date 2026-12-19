@@ -78,6 +78,9 @@ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
   void CaptureFrame();
   // Converts a frame from the Windows.Graphics.Capture capturer.
   void OnWgcFrame(const webrtc::DesktopFrame& frame);
+  void ConvertFrame(const webrtc::DesktopFrame& frame,
+                    int max_width,
+                    int max_height);
   webrtc::DesktopCaptureOptions options_;
   std::unique_ptr<webrtc::DesktopCapturer> capturer_;
   std::unique_ptr<webrtc::Thread> thread_;
