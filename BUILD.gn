@@ -359,12 +359,35 @@ rtc_shared_library("libwebrtc") {
   }
 }
 
+if (is_win) {
+  # Apart from "libwebrtc" because modules/desktop_capture depends on it, see
+  # patches/hdr_screen_capture.patch.
+  rtc_library("hdr_screen_capture") {
+    sources = [
+      "src/hdr_tone_map.h",
+      "src/win/hdr/hdr_desktop_converter.cc",
+      "src/win/hdr/hdr_desktop_converter.h",
+      "src/win/hdr/hdr_display.cc",
+      "src/win/hdr/hdr_display.h",
+    ]
+    if (is_clang) {
+      # See the comment in the "libwebrtc" target above.
+      suppressed_configs = [ "//build/config/clang:unsafe_buffers" ]
+    }
+    libs = [
+      "d3d11.lib",
+      "dxgi.lib",
+    ]
+  }
+}
+
 rtc_test("libwebrtc_cpp_api_unittests") {
   testonly = true
 
   sources = [
      "test/capture_region.test.cc",
      "test/field_trials.test.cc",
+     "test/hdr_tone_map.test.cc",
      "test/peerconnection_factory.test.cc",
      "test/rtp_parameters.test.cc",
      "test/video_processor.test.cc",
@@ -386,4 +409,15 @@ rtc_test("libwebrtc_cpp_api_unittests") {
     "//test:test_support",
     "//test:test_main",
   ]
+
+  if (is_win && libwebrtc_desktop_capture) {
+    sources += [
+      "test/hdr_desktop_converter.test.cc",
+      "test/hdr_screen_capture.test.cc",
+    ]
+    deps += [
+      ":hdr_screen_capture",
+      "../modules/desktop_capture",
+    ]
+  }
 }

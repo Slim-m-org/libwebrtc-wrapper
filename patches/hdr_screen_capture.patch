@@ -1,0 +1,347 @@
+diff --git a/modules/desktop_capture/BUILD.gn b/modules/desktop_capture/BUILD.gn
+index a845b09..079b438 100644
+--- a/modules/desktop_capture/BUILD.gn
++++ b/modules/desktop_capture/BUILD.gn
+@@ -543,6 +543,7 @@ rtc_library("desktop_capture") {
+     deps += [
+       "../../rtc_base:threading",
+       "../../rtc_base:win32",
++      "//libwebrtc:hdr_screen_capture",
+       "../../rtc_base/containers:flat_map",
+       "../../rtc_base/win:create_direct3d_device",
+       "../../rtc_base/win:get_activation_factory",
+diff --git a/modules/desktop_capture/win/dxgi_output_duplicator.cc b/modules/desktop_capture/win/dxgi_output_duplicator.cc
+index 946401a..910d874 100644
+--- a/modules/desktop_capture/win/dxgi_output_duplicator.cc
++++ b/modules/desktop_capture/win/dxgi_output_duplicator.cc
+@@ -11,15 +11,23 @@
+ #include "modules/desktop_capture/win/dxgi_output_duplicator.h"
+ 
+ #include <dxgi.h>
++#include <dxgi1_5.h>
+ #include <dxgiformat.h>
+ #include <unknwn.h>
+ #include <windows.h>
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdint>
+ #include <cstring>
++#include <iterator>
++#include <map>
+ #include <optional>
++#include <string>
+ 
++#include "libwebrtc/src/hdr_tone_map.h"
++#include "libwebrtc/src/win/hdr/hdr_desktop_converter.h"
++#include "libwebrtc/src/win/hdr/hdr_display.h"
+ #include "modules/desktop_capture/desktop_frame.h"
+ #include "modules/desktop_capture/desktop_frame_rotation.h"
+ #include "modules/desktop_capture/desktop_geometry.h"
+@@ -32,6 +40,7 @@
+ #include "rtc_base/checks.h"
+ #include "rtc_base/logging.h"
+ #include "rtc_base/string_utils.h"
++#include "rtc_base/time_utils.h"
+ #include "rtc_base/win32.h"
+ #include "system_wrappers/include/metrics.h"
+ 
+@@ -47,6 +56,28 @@ namespace {
+ // new frame.
+ const int kAcquireTimeoutMs = 0;
+ 
++// How often to look whether the SDR brightness slider moved.
++constexpr int64_t kSdrWhiteCheckIntervalMs = 500;
++
++// What Microsoft calls typical, for a monitor that does not say.
++constexpr float kTypicalSdrWhiteNits = 200.0f;
++
++// After this many failed conversions in a row HDR monitors are captured in
++// 8 bits again. Both live under the lock of DxgiDuplicatorController.
++constexpr int kMaxHdrFailures = 3;
++int g_hdr_failures = 0;
++
++// Says how each monitor is captured, once and again when it changes. It is a
++// warning because apps commonly keep nothing below that.
++void LogCapturePath(const std::string& device_name, const std::string& path) {
++  static auto* const logged = new std::map<std::string, std::string>();
++  std::string& last = (*logged)[device_name];
++  if (last != path) {
++    last = path;
++    RTC_LOG(LS_WARNING) << "Screen capture of " << device_name << ": " << path;
++  }
++}
++
+ DesktopRect RECTToDesktopRect(const RECT& rect) {
+   return DesktopRect::MakeLTRB(rect.left, rect.top, rect.right, rect.bottom);
+ }
+@@ -96,7 +127,10 @@ DxgiOutputDuplicator::~DxgiOutputDuplicator() {
+ 
+ bool DxgiOutputDuplicator::Initialize() {
+   if (DuplicateOutput()) {
+-    if (desc_.DesktopImageInSystemMemory) {
++    if (hdr_converter_) {
++      texture_.reset(new DxgiTextureStaging(device_, hdr_converter_.get(),
++                                            sdr_white_nits_));
++    } else if (desc_.DesktopImageInSystemMemory) {
+       texture_.reset(new DxgiTextureMapping(duplication_.Get()));
+     } else {
+       texture_.reset(new DxgiTextureStaging(device_));
+@@ -122,6 +156,17 @@ bool DxgiOutputDuplicator::DuplicateOutput() {
+   memset(&desc_, 0, sizeof(desc_));
+   duplication_->GetDesc(&desc_);
+ 
++  if (desc_.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
++      libwebrtc_capture::IsHdrOutput(output_.Get())) {
++    if (!DuplicateOutputAsScRgb()) {
++      return false;
++    }
++  } else {
++    hdr_converter_.reset();
++    sdr_white_level_.reset();
++    LogCapturePath(device_name_, "HDR off, 8 bit DuplicateOutput");
++  }
++
+   // DXGI_FORMAT_R16G16B16A16_FLOAT is returned for HDR monitor,
+   // DXGI_FORMAT_B8G8R8A8_UNORM for others.
+   if ((desc_.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) &&
+@@ -149,6 +194,88 @@ bool DxgiOutputDuplicator::DuplicateOutput() {
+   return true;
+ }
+ 
++bool DxgiOutputDuplicator::DuplicateOutputAsScRgb() {
++  std::string monitor;
++  if (libwebrtc_capture::IsHdrOutput(output_.Get())) {
++    sdr_white_level_.emplace(ToUtf16(device_name_));
++    const std::optional<float> nits = sdr_white_level_->Read();
++    sdr_white_nits_ = nits.value_or(kTypicalSdrWhiteNits);
++    monitor = "HDR on, SDR white " +
++              std::to_string(static_cast<int>(sdr_white_nits_ + 0.5f)) +
++              (nits ? " nits" : " nits assumed");
++  } else {
++    // Auto color management: also scRGB, but 1.0 is the monitor's own white.
++    sdr_white_level_.reset();
++    sdr_white_nits_ = libwebrtc_capture::kScRgbUnitNits;
++    monitor = "HDR off, composed in scRGB";
++  }
++
++  std::string problem;
++  ComPtr<IDXGIOutput5> output5;
++  if (g_hdr_failures >= kMaxHdrFailures) {
++    hdr_converter_.reset();
++    problem = "converting failed before";
++  } else if (FAILED(output_.As(&output5))) {
++    hdr_converter_.reset();
++    problem = "no IDXGIOutput5";
++  } else if (!hdr_converter_) {
++    hdr_converter_ = libwebrtc_capture::HdrDesktopConverter::Create(
++        device_.d3d_device(), device_.context(), &problem);
++  }
++
++  if (hdr_converter_) {
++    // Windows allows one duplication of an output per process.
++    duplication_.Reset();
++    static constexpr DXGI_FORMAT kFormats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT,
++                                               DXGI_FORMAT_B8G8R8A8_UNORM};
++    _com_error error = output5->DuplicateOutput1(
++        static_cast<IUnknown*>(device_.d3d_device()), 0, std::size(kFormats),
++        kFormats, duplication_.GetAddressOf());
++    if (error.Error() != S_OK || !duplication_) {
++      problem = "DuplicateOutput1 failed, " +
++                desktop_capture::utils::ComErrorToString(error);
++      hdr_converter_.reset();
++      duplication_.Reset();
++      error =
++          output_->DuplicateOutput(static_cast<IUnknown*>(device_.d3d_device()),
++                                   duplication_.GetAddressOf());
++      if (error.Error() != S_OK || !duplication_) {
++        RTC_LOG(LS_WARNING) << "Failed to go back to IDXGIOutput1: "
++                            << desktop_capture::utils::ComErrorToString(error);
++        return false;
++      }
++    }
++    memset(&desc_, 0, sizeof(desc_));
++    duplication_->GetDesc(&desc_);
++  }
++
++  LogCapturePath(device_name_,
++                 monitor + (hdr_converter_
++                                ? ", 16 bit float DuplicateOutput1 to sRGB"
++                                : ", 8 bit DuplicateOutput with wrong colours, "
++                                  "because: " +
++                                      problem));
++  return true;
++}
++
++bool DxgiOutputDuplicator::SdrWhiteLevelChanged() {
++  const int64_t now = TimeMillis();
++  if (!hdr_converter_ || !sdr_white_level_ ||
++      now - sdr_white_checked_ms_ < kSdrWhiteCheckIntervalMs) {
++    return false;
++  }
++  sdr_white_checked_ms_ = now;
++  const std::optional<float> nits = sdr_white_level_->Read();
++  return nits && std::abs(*nits - sdr_white_nits_) >= 1.0f;
++}
++
++bool DxgiOutputDuplicator::Restart() {
++  texture_.reset();
++  duplication_.Reset();
++  redraw_all_ = true;
++  return Initialize();
++}
++
+ bool DxgiOutputDuplicator::ReleaseFrame() {
+   RTC_DCHECK(duplication_);
+   _com_error error = duplication_->ReleaseFrame();
+@@ -200,6 +327,11 @@ bool DxgiOutputDuplicator::Duplicate(Context* context,
+     return false;
+   }
+ 
++  // A still desktop sends no new image after the slider moved, so ask for one.
++  if (SdrWhiteLevelChanged() && !Restart()) {
++    return false;
++  }
++
+   DXGI_OUTDUPL_FRAME_INFO frame_info;
+   memset(&frame_info, 0, sizeof(frame_info));
+   ComPtr<IDXGIResource> resource;
+@@ -220,10 +352,20 @@ bool DxgiOutputDuplicator::Duplicate(Context* context,
+   updated_region.Swap(&context->updated_region);
+   if (error.Error() == S_OK && frame_info.AccumulatedFrames > 0 && resource) {
+     DetectUpdatedRegion(frame_info, &context->updated_region);
++    if (redraw_all_) {
++      context->updated_region.SetRect(GetUntranslatedDesktopRect());
++    }
+     SpreadContextChange(context);
+     if (!texture_->CopyFrom(frame_info, resource.Get())) {
++      if (hdr_converter_) {
++        ++g_hdr_failures;
++      }
+       return false;
+     }
++    redraw_all_ = false;
++    if (hdr_converter_) {
++      g_hdr_failures = 0;
++    }
+     updated_region.AddRegion(context->updated_region);
+     // TODO(zijiehe): Figure out why clearing context->updated_region() here
+     // triggers screen flickering?
+diff --git a/modules/desktop_capture/win/dxgi_output_duplicator.h b/modules/desktop_capture/win/dxgi_output_duplicator.h
+index c12e70e..600b7bf 100644
+--- a/modules/desktop_capture/win/dxgi_output_duplicator.h
++++ b/modules/desktop_capture/win/dxgi_output_duplicator.h
+@@ -23,6 +23,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include "libwebrtc/src/win/hdr/hdr_desktop_converter.h"
++#include "libwebrtc/src/win/hdr/hdr_display.h"
+ #include "modules/desktop_capture/desktop_frame_rotation.h"
+ #include "modules/desktop_capture/desktop_geometry.h"
+ #include "modules/desktop_capture/desktop_region.h"
+@@ -114,6 +116,17 @@ class DxgiOutputDuplicator {
+   // Returns false if system does not support IDXGIOutputDuplication.
+   bool DuplicateOutput();
+ 
++  // DuplicateOutput() hands an HDR desktop over as 8 bit linear light cut at 80
++  // nits. This asks for the scRGB image instead, to convert it properly, and
++  // keeps the 8 bit one when that fails. Returns false if neither works.
++  bool DuplicateOutputAsScRgb();
++
++  // Whether the user moved the SDR brightness slider of this HDR monitor.
++  bool SdrWhiteLevelChanged();
++
++  // Starts over with the current SDR white level.
++  bool Restart();
++
+   // Returns a DesktopRect with the same size of desktop_size(), but translated
+   // by offset.
+   DesktopRect GetTranslatedDesktopRect(DesktopVector offset) const;
+@@ -137,6 +150,13 @@ class DxgiOutputDuplicator {
+   Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
+   DXGI_OUTDUPL_DESC desc_;
+   std::vector<uint8_t> metadata_;
++  // Set while this output is captured as scRGB. Outlives `texture_`.
++  std::unique_ptr<libwebrtc_capture::HdrDesktopConverter> hdr_converter_;
++  // Set on an HDR monitor, not on an SDR one that is composed as scRGB.
++  std::optional<libwebrtc_capture::SdrWhiteLevel> sdr_white_level_;
++  float sdr_white_nits_ = 0.0f;
++  int64_t sdr_white_checked_ms_ = 0;
++  bool redraw_all_ = false;
+   std::unique_ptr<DxgiTexture> texture_;
+   Rotation rotation_;
+   DesktopSize unrotated_size_;
+diff --git a/modules/desktop_capture/win/dxgi_texture_staging.cc b/modules/desktop_capture/win/dxgi_texture_staging.cc
+index e9e57f7..a67a6c8 100644
+--- a/modules/desktop_capture/win/dxgi_texture_staging.cc
++++ b/modules/desktop_capture/win/dxgi_texture_staging.cc
+@@ -33,6 +33,14 @@ namespace webrtc {
+ DxgiTextureStaging::DxgiTextureStaging(const D3dDevice& device)
+     : device_(device) {}
+ 
++DxgiTextureStaging::DxgiTextureStaging(
++    const D3dDevice& device,
++    libwebrtc_capture::HdrDesktopConverter* hdr_converter,
++    float sdr_white_nits)
++    : device_(device),
++      hdr_converter_(hdr_converter),
++      sdr_white_nits_(sdr_white_nits) {}
++
+ DxgiTextureStaging::~DxgiTextureStaging() = default;
+ 
+ bool DxgiTextureStaging::InitializeStage(ID3D11Texture2D* texture) {
+@@ -102,6 +110,19 @@ bool DxgiTextureStaging::CopyFromTexture(
+   RTC_DCHECK_GT(frame_info.AccumulatedFrames, 0);
+   RTC_DCHECK(texture);
+ 
++  if (hdr_converter_) {
++    D3D11_TEXTURE2D_DESC desc = {0};
++    texture->GetDesc(&desc);
++    // A full screen SDR app can still deliver its own 8 bit image.
++    if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++      texture = hdr_converter_->Convert(texture, sdr_white_nits_);
++      if (!texture) {
++        RTC_LOG(LS_ERROR) << "Failed to convert an HDR desktop image.";
++        return false;
++      }
++    }
++  }
++
+   // AcquireNextFrame returns a CPU inaccessible IDXGIResource, so we need to
+   // copy it to a CPU accessible staging ID3D11Texture2D.
+   if (!InitializeStage(texture)) {
+diff --git a/modules/desktop_capture/win/dxgi_texture_staging.h b/modules/desktop_capture/win/dxgi_texture_staging.h
+index 58a3d0f..40f1120 100644
+--- a/modules/desktop_capture/win/dxgi_texture_staging.h
++++ b/modules/desktop_capture/win/dxgi_texture_staging.h
+@@ -16,6 +16,7 @@
+ #include <dxgi1_2.h>
+ #include <wrl/client.h>
+ 
++#include "libwebrtc/src/win/hdr/hdr_desktop_converter.h"
+ #include "modules/desktop_capture/desktop_geometry.h"
+ #include "modules/desktop_capture/win/d3d_device.h"
+ #include "modules/desktop_capture/win/dxgi_texture.h"
+@@ -35,6 +36,12 @@ class DxgiTextureStaging : public DxgiTexture {
+   // of input device to make sure it outlives this instance.
+   explicit DxgiTextureStaging(const D3dDevice& device);
+ 
++  // As above, and turns scRGB images into sRGB with `hdr_converter`, which must
++  // outlive this instance, for a monitor showing SDR white at `sdr_white_nits`.
++  DxgiTextureStaging(const D3dDevice& device,
++                     libwebrtc_capture::HdrDesktopConverter* hdr_converter,
++                     float sdr_white_nits);
++
+   ~DxgiTextureStaging() override;
+ 
+  protected:
+@@ -59,6 +66,8 @@ class DxgiTextureStaging : public DxgiTexture {
+ 
+   const DesktopRect desktop_rect_;
+   const D3dDevice device_;
++  libwebrtc_capture::HdrDesktopConverter* const hdr_converter_ = nullptr;
++  const float sdr_white_nits_ = 0.0f;
+   Microsoft::WRL::ComPtr<ID3D11Texture2D> stage_;
+   Microsoft::WRL::ComPtr<IDXGISurface> surface_;
+ };

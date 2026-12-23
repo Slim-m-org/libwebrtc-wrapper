@@ -94,6 +94,9 @@ copy .vpython3 ..
 call git apply "libwebrtc\patches\custom_audio_source_m150.patch" -v --ignore-space-change --ignore-whitespace --whitespace=nowarn
 call git apply "libwebrtc\patches\add_libwebrtc_build_target.patch" -v --ignore-space-change --ignore-whitespace --whitespace=nowarn
 call git apply "libwebrtc\patches\allow_176k4_192k_shared_mode_formats.patch" -v --ignore-space-change --ignore-whitespace --whitespace=nowarn
+rem Without this one HDR monitors are silently shared in wrong colours again.
+call git apply "libwebrtc\patches\hdr_screen_capture.patch" -v --ignore-space-change --ignore-whitespace --whitespace=nowarn
+if errorlevel 1 exit /b 1
 cd ..
 
 
@@ -118,6 +121,12 @@ rem build
 ninja.exe -C %OUTPUT_DIR% libwebrtc libwebrtc_cpp_api_unittests
 
 if errorlevel 1 exit /b 1
+
+rem An x64 runner cannot start the arm64 tests.
+if "!arch!" == "x64" (
+  "%OUTPUT_DIR%\libwebrtc_cpp_api_unittests.exe" --gtest_filter=Hdr*
+  if errorlevel 1 exit /b 1
+)
 
 rem copy static library for release build
 copy "%OUTPUT_DIR%\libwebrtc.dll.lib" "%ARTIFACTS_DIR%\lib"
