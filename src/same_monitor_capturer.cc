@@ -184,8 +184,11 @@ bool SameMonitorCapturer::Resume() {
     // Names may have moved on since the list was read: check the next frame.
     checked_ms_ = now - kCheckIntervalMs;
   }
+  // DXGI refuses a screen that is not in use, and then GDI would do the rest of
+  // the share.
+  const std::vector<std::wstring> names = monitors_->ScreenNames();
   const std::optional<int> index = monitors_->IndexOf(name_);
-  if (!index) {
+  if (!index || std::find(names.begin(), names.end(), name_) == names.end()) {
     return false;
   }
   reload_();
@@ -218,10 +221,15 @@ std::optional<std::wstring> SameMonitorCapturer::FindMonitor() {
   return std::nullopt;
 }
 
-std::wstring SameMonitorCapturer::State() const {
+std::wstring SameMonitorCapturer::State() {
   std::wstring state = monitors_->StateOf(name_);
   if (device_ids_.empty()) {
-    for (const std::wstring& name : monitors_->ScreenNames()) {
+    const std::vector<std::wstring> names = monitors_->ScreenNames();
+    if (names.size() > 1) {
+      // From now on, a last screen left may be another one.
+      was_only_screen_ = false;
+    }
+    for (const std::wstring& name : names) {
       state += L"\n" + name;
     }
   }

@@ -58,6 +58,8 @@ struct Desktop {
   bool has_ids = true;
   int reads = 0;
   bool select_works = true;
+  // A screen that Windows lists but does not use now.
+  std::wstring inactive = L"";
 
   // The monitors that DXGI cannot duplicate now.
   std::wstring without_dxgi = L"";
@@ -114,7 +116,9 @@ class FakeMonitors : public MonitorList {
   std::vector<std::wstring> ScreenNames() const override {
     std::vector<std::wstring> names;
     for (const Screen& screen : desktop_->screens) {
-      names.push_back(screen.name);
+      if (screen.name != desktop_->inactive) {
+        names.push_back(screen.name);
+      }
     }
     return names;
   }
@@ -198,7 +202,9 @@ class FakeDxgi : public FakeCapturer {
  public:
   using FakeCapturer::FakeCapturer;
 
-  bool SelectSource(SourceId id) override { return Select(id); }
+  bool SelectSource(SourceId id) override {
+    return Select(id) && name() != desktop_->inactive;
+  }
   void CaptureFrame() override {
     if (!desktop_->loaded) {
       Load();
@@ -391,6 +397,39 @@ TEST_F(SameMonitorCapturerTest, OnlyScreenWithoutIdentityIsFollowed) {
     EXPECT_EQ(Capture(), 'A');
   }
   EXPECT_EQ(desktop_.reloads, 1);
+}
+
+TEST_F(SameMonitorCapturerTest, SecondScreenIsNotFollowedWhenTheOnlyOneGoes) {
+  desktop_.readable = false;
+  desktop_.has_ids = false;
+  Share({{L"1", L"A"}}, 0);
+  EXPECT_EQ(Capture(), 'A');
+  desktop_.screens = {{L"1", L"A"}, {L"2", L"B"}};
+  EXPECT_EQ(Capture(), kPaused);
+  desktop_.screens = {{L"2", L"B"}};
+  for (int i = 0; i < 10; ++i) {
+    SCOPED_TRACE(i);
+    clock_.Pass(500);
+    EXPECT_EQ(Capture(), kPaused);
+  }
+  desktop_.screens = {{L"1", L"A"}};
+  clock_.Pass(500);
+  EXPECT_EQ(Capture(), 'A');
+}
+
+TEST_F(SameMonitorCapturerTest, ScreenInactiveForAMomentKeepsDxgi) {
+  Share({{L"1", L"A"}, {L"2", L"B"}}, 0);
+  EXPECT_EQ(Capture(), 'A');
+  desktop_.screens = {{L"1", L"B"}, {L"2", L"A"}};
+  EXPECT_EQ(Capture(), kPaused);
+  desktop_.screens = {{L"1", L"A"}, {L"2", L"B"}};
+  desktop_.inactive = L"1";
+  clock_.Pass(500);
+  EXPECT_EQ(Capture(), kPaused);
+  desktop_.inactive = L"";
+  clock_.Pass(500);
+  EXPECT_EQ(Capture(), 'A');
+  EXPECT_TRUE(from_dxgi_);
 }
 
 TEST_F(SameMonitorCapturerTest, OneOfSeveralWithoutIdentityPausesAtAChange) {

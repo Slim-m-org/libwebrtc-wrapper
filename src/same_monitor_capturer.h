@@ -68,7 +68,7 @@ class SameMonitorCapturer final : public webrtc::DesktopCapturer,
 
   // What StateOf() says of |name_|, and the other screens while that cannot
   // tell one monitor from another.
-  std::wstring State() const;
+  std::wstring State();
 
   const std::unique_ptr<webrtc::DesktopCapturer> capturer_;
   const std::unique_ptr<libwebrtc_capture::MonitorList> monitors_;
@@ -80,6 +80,7 @@ class SameMonitorCapturer final : public webrtc::DesktopCapturer,
   // Several when the screen is duplicated; any of them shows what was chosen.
   std::vector<std::wstring> paths_;
   std::vector<std::wstring> device_ids_;
+  // Whether there was never more than the one screen.
   bool was_only_screen_ = false;
   // What State() said when |name_| was last found to be right.
   std::wstring checked_state_;
