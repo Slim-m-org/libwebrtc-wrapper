@@ -25,6 +25,9 @@ class SdrWhiteLevel {
   // In nits; empty when Windows does not say.
   std::optional<float> Read() const;
 
+  // Makes Read() return |nits| for every monitor until it gets nothing.
+  static void SetForTesting(std::optional<float> nits);
+
  private:
   struct Target {
     LUID adapter;

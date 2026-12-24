@@ -8,37 +8,15 @@
 
 #include <vector>
 
+#include "libwebrtc/src/win/display_monitors.h"
+
 namespace libwebrtc_capture {
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
 
-// The active display paths, or none when Windows cannot list them.
-std::vector<DISPLAYCONFIG_PATH_INFO> ActivePaths() {
-  // The setup can change between the two calls, which the second one reports.
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    UINT32 path_count = 0;
-    UINT32 mode_count = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
-                                    &mode_count) != ERROR_SUCCESS) {
-      return {};
-    }
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-    const LONG result =
-        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
-                           &mode_count, modes.data(), nullptr);
-    if (result == ERROR_SUCCESS) {
-      paths.resize(path_count);
-      return paths;
-    }
-    if (result != ERROR_INSUFFICIENT_BUFFER) {
-      return {};
-    }
-  }
-  return {};
-}
+std::optional<float> g_white_for_testing;
 
 }  // namespace
 
@@ -51,21 +29,22 @@ bool IsHdrOutput(IDXGIOutput* output) {
 }
 
 SdrWhiteLevel::SdrWhiteLevel(const std::wstring& gdi_name) {
-  for (const DISPLAYCONFIG_PATH_INFO& path : ActivePaths()) {
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME source = {};
-    source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-    source.header.size = sizeof(source);
-    source.header.adapterId = path.sourceInfo.adapterId;
-    source.header.id = path.sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&source.header) == ERROR_SUCCESS &&
-        gdi_name == source.viewGdiDeviceName) {
-      target_ = Target{path.targetInfo.adapterId, path.targetInfo.id};
+  const std::optional<std::vector<DisplayPath>> paths = ActiveDisplayPaths();
+  if (!paths) {
+    return;
+  }
+  for (const DisplayPath& path : *paths) {
+    if (path.gdi_name == gdi_name) {
+      target_ = Target{path.adapter, path.target_id};
       return;
     }
   }
 }
 
 std::optional<float> SdrWhiteLevel::Read() const {
+  if (g_white_for_testing) {
+    return g_white_for_testing;
+  }
   if (!target_) {
     return std::nullopt;
   }
@@ -80,6 +59,11 @@ std::optional<float> SdrWhiteLevel::Read() const {
   }
   // Windows counts in thousandths of 80 nits.
   return static_cast<float>(level.SDRWhiteLevel) * 80.0f / 1000.0f;
+}
+
+// static
+void SdrWhiteLevel::SetForTesting(std::optional<float> nits) {
+  g_white_for_testing = nits;
 }
 
 }  // namespace libwebrtc_capture

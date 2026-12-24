@@ -10,13 +10,224 @@ index a845b09..079b438 100644
        "../../rtc_base/containers:flat_map",
        "../../rtc_base/win:create_direct3d_device",
        "../../rtc_base/win:get_activation_factory",
+diff --git a/modules/desktop_capture/win/d3d_device.cc b/modules/desktop_capture/win/d3d_device.cc
+index c19c87a..15bac9f 100644
+--- a/modules/desktop_capture/win/d3d_device.cc
++++ b/modules/desktop_capture/win/d3d_device.cc
+@@ -20,6 +20,12 @@ namespace webrtc {
+ 
+ using Microsoft::WRL::ComPtr;
+ 
++namespace {
++
++D3dDevice* g_device_for_testing = nullptr;
++
++}  // namespace
++
+ D3dDevice::D3dDevice() = default;
+ D3dDevice::D3dDevice(const D3dDevice& other) = default;
+ D3dDevice::D3dDevice(D3dDevice&& other) = default;
+@@ -66,8 +72,23 @@ bool D3dDevice::Initialize(const ComPtr<IDXGIAdapter>& adapter) {
+   return true;
+ }
+ 
++// static
++void D3dDevice::SetAdapterForTesting(const D3dDevice& device,
++                                     const ComPtr<IDXGIAdapter>& adapter) {
++  delete g_device_for_testing;
++  g_device_for_testing = nullptr;
++  if (adapter) {
++    g_device_for_testing = new D3dDevice(device);
++    g_device_for_testing->dxgi_adapter_ = adapter;
++  }
++}
++
+ // static
+ std::vector<D3dDevice> D3dDevice::EnumDevices() {
++  if (g_device_for_testing) {
++    return {*g_device_for_testing};
++  }
++
+   ComPtr<IDXGIFactory1> factory;
+   _com_error error =
+       CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+diff --git a/modules/desktop_capture/win/d3d_device.h b/modules/desktop_capture/win/d3d_device.h
+index aeb9d18..68e23a3 100644
+--- a/modules/desktop_capture/win/d3d_device.h
++++ b/modules/desktop_capture/win/d3d_device.h
+@@ -40,6 +40,12 @@ class D3dDevice {
+   // anything wrong.
+   static std::vector<D3dDevice> EnumDevices();
+ 
++  // Makes EnumDevices() return one device that draws like `device` and has the
++  // monitors of `adapter`. A null `adapter` ends that.
++  static void SetAdapterForTesting(
++      const D3dDevice& device,
++      const Microsoft::WRL::ComPtr<IDXGIAdapter>& adapter);
++
+  private:
+   // Instances of D3dDevice should only be created by EnumDevices() static
+   // function.
+diff --git a/modules/desktop_capture/win/dxgi_duplicator_controller.cc b/modules/desktop_capture/win/dxgi_duplicator_controller.cc
+index a140029..34de89d 100644
+--- a/modules/desktop_capture/win/dxgi_duplicator_controller.cc
++++ b/modules/desktop_capture/win/dxgi_duplicator_controller.cc
+@@ -40,6 +40,11 @@ namespace {
+ 
+ constexpr DWORD kInvalidSessionId = 0xFFFFFFFF;
+ 
++// How soon to look again for a missing monitor. Doubled every time, because it
++// interrupts the capture of all the others.
++constexpr int64_t kMissingMonitorRetryMs = 3000;
++constexpr int64_t kMaxMissingMonitorRetryMs = 60000;
++
+ DWORD GetCurrentSessionId() {
+   DWORD session_id = kInvalidSessionId;
+   if (!::ProcessIdToSessionId(::GetCurrentProcessId(), &session_id)) {
+@@ -130,14 +135,14 @@ bool DxgiDuplicatorController::RetrieveD3dInfo(D3dInfo* info) {
+ 
+ DxgiDuplicatorController::Result DxgiDuplicatorController::Duplicate(
+     DxgiFrame* frame) {
+-  return DoDuplicate(frame, -1);
++  return DoDuplicate(frame, std::string());
+ }
+ 
+ DxgiDuplicatorController::Result DxgiDuplicatorController::DuplicateMonitor(
+     DxgiFrame* frame,
+-    int monitor_id) {
+-  RTC_DCHECK_GE(monitor_id, 0);
+-  return DoDuplicate(frame, monitor_id);
++    const std::string& device_name) {
++  RTC_DCHECK(!device_name.empty());
++  return DoDuplicate(frame, device_name);
+ }
+ 
+ DesktopVector DxgiDuplicatorController::system_dpi() {
+@@ -168,7 +173,7 @@ bool DxgiDuplicatorController::GetDeviceNames(
+ 
+ DxgiDuplicatorController::Result DxgiDuplicatorController::DoDuplicate(
+     DxgiFrame* frame,
+-    int monitor_id) {
++    const std::string& device_name) {
+   RTC_DCHECK(frame);
+   MutexLock lock(&mutex_);
+ 
+@@ -200,6 +205,28 @@ DxgiDuplicatorController::Result DxgiDuplicatorController::DoDuplicate(
+     return Result::INITIALIZATION_FAILED;
+   }
+ 
++  int monitor_id = -1;
++  if (!device_name.empty()) {
++    monitor_id = FindMonitor(device_name);
++    if (monitor_id < 0) {
++      const int64_t now = TimeMillis();
++      MissingMonitor& missing =
++          missing_monitors_
++              .try_emplace(device_name,
++                           MissingMonitor{now, kMissingMonitorRetryMs})
++              .first->second;
++      if (now >= missing.retry_at_ms) {
++        RTC_LOG(LS_WARNING) << device_name << " cannot be duplicated now.";
++        missing.retry_at_ms = now + missing.wait_ms;
++        missing.wait_ms =
++            std::min(2 * missing.wait_ms, kMaxMissingMonitorRetryMs);
++        Deinitialize();
++      }
++      return Result::INITIALIZATION_FAILED;
++    }
++    missing_monitors_.erase(device_name);
++  }
++
+   if (!frame->Prepare(SelectedDesktopSize(monitor_id), monitor_id)) {
+     return Result::FRAME_PREPARE_FAILED;
+   }
+@@ -460,6 +487,14 @@ void DxgiDuplicatorController::GetDeviceNamesUnlocked(
+   }
+ }
+ 
++int DxgiDuplicatorController::FindMonitor(
++    const std::string& device_name) const {
++  std::vector<std::string> names;
++  GetDeviceNamesUnlocked(&names);
++  const auto it = std::find(names.begin(), names.end(), device_name);
++  return it == names.end() ? -1 : static_cast<int>(it - names.begin());
++}
++
+ DesktopSize DxgiDuplicatorController::SelectedDesktopSize(
+     int monitor_id) const {
+   if (monitor_id < 0) {
+diff --git a/modules/desktop_capture/win/dxgi_duplicator_controller.h b/modules/desktop_capture/win/dxgi_duplicator_controller.h
+index c1b8254..476cab1 100644
+--- a/modules/desktop_capture/win/dxgi_duplicator_controller.h
++++ b/modules/desktop_capture/win/dxgi_duplicator_controller.h
+@@ -15,6 +15,7 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <map>
+ #include <optional>
+ #include <string>
+ #include <vector>
+@@ -107,11 +108,13 @@ class RTC_EXPORT DxgiDuplicatorController {
+   // synchronize them manually. We should find a way to do it.
+   Result Duplicate(DxgiFrame* frame);
+ 
+-  // Captures one monitor and writes into target. `monitor_id` must be >= 0. If
+-  // `monitor_id` is greater than the total screen count of all the Duplicators,
+-  // this function returns false. May retain a reference to `frame`'s underlying
++  // Captures the monitor called `device_name`, as in GetDeviceNames(), and
++  // writes into target. A name rather than an index, because a monitor that
++  // cannot be duplicated is left out and the others move up: its index would
++  // then capture another monitor. Returns INITIALIZATION_FAILED while it is
++  // missing. May retain a reference to `frame`'s underlying
+   // |SharedDesktopFrame|.
+-  Result DuplicateMonitor(DxgiFrame* frame, int monitor_id);
++  Result DuplicateMonitor(DxgiFrame* frame, const std::string& device_name);
+ 
+   // Returns dpi of current system. Returns an empty DesktopVector if system
+   // does not support DXGI based capturer.
+@@ -148,11 +151,15 @@ class RTC_EXPORT DxgiDuplicatorController {
+   void AddRef();
+   void Release();
+ 
+-  // Does the real duplication work. Setting `monitor_id` < 0 to capture entire
++  // Does the real duplication work. An empty `device_name` captures the entire
+   // screen. This function calls Initialize(). And if the duplication failed,
+   // this function calls Deinitialize() to ensure the Dxgi components can be
+   // reinitialized next time.
+-  Result DoDuplicate(DxgiFrame* frame, int monitor_id);
++  Result DoDuplicate(DxgiFrame* frame, const std::string& device_name);
++
++  // Returns the current index of a monitor, or -1 if it is not duplicated.
++  int FindMonitor(const std::string& device_name) const
++      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+ 
+   // Unload all the DXGI components and releases the resources. This function
+   // wraps Deinitialize() with `mutex_`.
+@@ -263,6 +270,14 @@ class RTC_EXPORT DxgiDuplicatorController {
+       RTC_GUARDED_BY(mutex_);
+   // A number to indicate how many successful duplications have been performed.
+   uint32_t succeeded_duplications_ RTC_GUARDED_BY(mutex_) = 0;
++
++  // When to reinitialize Dxgi components next to find a missing monitor.
++  struct MissingMonitor {
++    int64_t retry_at_ms;
++    int64_t wait_ms;
++  };
++  std::map<std::string, MissingMonitor> missing_monitors_
++      RTC_GUARDED_BY(mutex_);
+ };
+ 
+ }  // namespace webrtc
 diff --git a/modules/desktop_capture/win/dxgi_output_duplicator.cc b/modules/desktop_capture/win/dxgi_output_duplicator.cc
-index 946401a..910d874 100644
+index 946401a..edb0fe2 100644
 --- a/modules/desktop_capture/win/dxgi_output_duplicator.cc
 +++ b/modules/desktop_capture/win/dxgi_output_duplicator.cc
-@@ -11,15 +11,23 @@
+@@ -10,16 +10,25 @@
+ 
  #include "modules/desktop_capture/win/dxgi_output_duplicator.h"
  
++#include <d3d11.h>
  #include <dxgi.h>
 +#include <dxgi1_5.h>
  #include <dxgiformat.h>
@@ -38,7 +249,7 @@ index 946401a..910d874 100644
  #include "modules/desktop_capture/desktop_frame.h"
  #include "modules/desktop_capture/desktop_frame_rotation.h"
  #include "modules/desktop_capture/desktop_geometry.h"
-@@ -32,6 +40,7 @@
+@@ -32,6 +41,7 @@
  #include "rtc_base/checks.h"
  #include "rtc_base/logging.h"
  #include "rtc_base/string_utils.h"
@@ -46,7 +257,7 @@ index 946401a..910d874 100644
  #include "rtc_base/win32.h"
  #include "system_wrappers/include/metrics.h"
  
-@@ -47,6 +56,28 @@ namespace {
+@@ -47,6 +57,97 @@ namespace {
  // new frame.
  const int kAcquireTimeoutMs = 0;
  
@@ -56,16 +267,85 @@ index 946401a..910d874 100644
 +// What Microsoft calls typical, for a monitor that does not say.
 +constexpr float kTypicalSdrWhiteNits = 200.0f;
 +
-+// After this many failed conversions in a row HDR monitors are captured in
-+// 8 bits again. Both live under the lock of DxgiDuplicatorController.
++// Windows sends the whole desktop right after a duplication starts, even when
++// nothing moves. Less than what DxgiDuplicatorController waits for it.
++constexpr int64_t kFirstFrameTimeoutMs = 400;
++
++// After this many failures in a row a monitor is captured in 8 bits again. A
++// display mode change can cause several at once, so they count once a second.
 +constexpr int kMaxHdrFailures = 3;
-+int g_hdr_failures = 0;
++constexpr int64_t kHdrFailureIntervalMs = 1000;
++
++// How long that lasts before one more attempt; doubled every time.
++constexpr int64_t kFirstHdrRetryMs = 60000;
++
++// What outlives the duplicators of one monitor.
++struct MonitorHistory {
++  std::string logged_path;
++  int hdr_failures = 0;
++  int64_t last_hdr_failure_ms = 0;
++  int64_t hdr_retry_wait_ms = kFirstHdrRetryMs;
++  // Asked for a frame in 8 bits after those failures, and got none so far.
++  bool eight_bit_unproven = false;
++};
++
++// Used under the lock of DxgiDuplicatorController only.
++MonitorHistory& HistoryOf(const std::string& device_name) {
++  static auto* const histories = new std::map<std::string, MonitorHistory>();
++  return (*histories)[device_name];
++}
++
++void CountHdrFailure(const std::string& device_name) {
++  MonitorHistory& history = HistoryOf(device_name);
++  const int64_t now = TimeMillis();
++  if (history.hdr_failures == 0 ||
++      now - history.last_hdr_failure_ms >= kHdrFailureIntervalMs) {
++    ++history.hdr_failures;
++    history.last_hdr_failure_ms = now;
++  }
++}
++
++bool IsHdrRetryDue(const std::string& device_name) {
++  const MonitorHistory& history = HistoryOf(device_name);
++  return TimeMillis() - history.last_hdr_failure_ms >=
++         history.hdr_retry_wait_ms;
++}
++
++// Whether to leave scRGB alone for now. A monitor that is asleep sends nothing
++// in 8 bits either, which clears scRGB of the blame.
++bool HdrKeepsFailing(const std::string& device_name) {
++  MonitorHistory& history = HistoryOf(device_name);
++  if (history.hdr_failures < kMaxHdrFailures) {
++    return false;
++  }
++  if (history.eight_bit_unproven) {
++    history.eight_bit_unproven = false;
++    history.hdr_failures = 0;
++    return false;
++  }
++  if (IsHdrRetryDue(device_name)) {
++    history.hdr_retry_wait_ms *= 2;
++    // One more failure is enough to go back.
++    history.hdr_failures = kMaxHdrFailures - 1;
++    return false;
++  }
++  return true;
++}
++
++bool IsEightBit(IDXGIResource* resource) {
++  ComPtr<ID3D11Texture2D> texture;
++  if (FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) {
++    return false;
++  }
++  D3D11_TEXTURE2D_DESC desc = {0};
++  texture->GetDesc(&desc);
++  return desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
++}
 +
 +// Says how each monitor is captured, once and again when it changes. It is a
 +// warning because apps commonly keep nothing below that.
 +void LogCapturePath(const std::string& device_name, const std::string& path) {
-+  static auto* const logged = new std::map<std::string, std::string>();
-+  std::string& last = (*logged)[device_name];
++  std::string& last = HistoryOf(device_name).logged_path;
 +  if (last != path) {
 +    last = path;
 +    RTC_LOG(LS_WARNING) << "Screen capture of " << device_name << ": " << path;
@@ -75,9 +355,12 @@ index 946401a..910d874 100644
  DesktopRect RECTToDesktopRect(const RECT& rect) {
    return DesktopRect::MakeLTRB(rect.left, rect.top, rect.right, rect.bottom);
  }
-@@ -96,7 +127,10 @@ DxgiOutputDuplicator::~DxgiOutputDuplicator() {
+@@ -95,8 +196,13 @@ DxgiOutputDuplicator::~DxgiOutputDuplicator() {
+ }
  
  bool DxgiOutputDuplicator::Initialize() {
++  first_frame_seen_ = false;
++  first_frame_wait_start_ms_.reset();
    if (DuplicateOutput()) {
 -    if (desc_.DesktopImageInSystemMemory) {
 +    if (hdr_converter_) {
@@ -87,30 +370,14 @@ index 946401a..910d874 100644
        texture_.reset(new DxgiTextureMapping(duplication_.Get()));
      } else {
        texture_.reset(new DxgiTextureStaging(device_));
-@@ -122,6 +156,17 @@ bool DxgiOutputDuplicator::DuplicateOutput() {
-   memset(&desc_, 0, sizeof(desc_));
-   duplication_->GetDesc(&desc_);
+@@ -110,6 +216,58 @@ bool DxgiOutputDuplicator::Initialize() {
  
-+  if (desc_.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-+      libwebrtc_capture::IsHdrOutput(output_.Get())) {
-+    if (!DuplicateOutputAsScRgb()) {
-+      return false;
-+    }
-+  } else {
-+    hdr_converter_.reset();
-+    sdr_white_level_.reset();
-+    LogCapturePath(device_name_, "HDR off, 8 bit DuplicateOutput");
-+  }
-+
-   // DXGI_FORMAT_R16G16B16A16_FLOAT is returned for HDR monitor,
-   // DXGI_FORMAT_B8G8R8A8_UNORM for others.
-   if ((desc_.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) &&
-@@ -149,6 +194,88 @@ bool DxgiOutputDuplicator::DuplicateOutput() {
-   return true;
- }
- 
-+bool DxgiOutputDuplicator::DuplicateOutputAsScRgb() {
-+  std::string monitor;
+ bool DxgiOutputDuplicator::DuplicateOutput() {
+   RTC_DCHECK(!duplication_);
++  std::string monitor = "HDR off";
++  std::string problem;
++  bool scrgb = false;
++  eight_bit_after_failures_ = false;
 +  if (libwebrtc_capture::IsHdrOutput(output_.Get())) {
 +    sdr_white_level_.emplace(ToUtf16(device_name_));
 +    const std::optional<float> nits = sdr_white_level_->Read();
@@ -118,61 +385,121 @@ index 946401a..910d874 100644
 +    monitor = "HDR on, SDR white " +
 +              std::to_string(static_cast<int>(sdr_white_nits_ + 0.5f)) +
 +              (nits ? " nits" : " nits assumed");
++    scrgb = PrepareScRgb(&problem) && DuplicateOutputAsScRgb(&problem);
++    if (!scrgb && !DuplicateOutputAsEightBit()) {
++      return false;
++    }
 +  } else {
-+    // Auto color management: also scRGB, but 1.0 is the monitor's own white.
 +    sdr_white_level_.reset();
-+    sdr_white_nits_ = libwebrtc_capture::kScRgbUnitNits;
-+    monitor = "HDR off, composed in scRGB";
-+  }
-+
-+  std::string problem;
-+  ComPtr<IDXGIOutput5> output5;
-+  if (g_hdr_failures >= kMaxHdrFailures) {
-+    hdr_converter_.reset();
-+    problem = "converting failed before";
-+  } else if (FAILED(output_.As(&output5))) {
-+    hdr_converter_.reset();
-+    problem = "no IDXGIOutput5";
-+  } else if (!hdr_converter_) {
-+    hdr_converter_ = libwebrtc_capture::HdrDesktopConverter::Create(
-+        device_.d3d_device(), device_.context(), &problem);
-+  }
-+
-+  if (hdr_converter_) {
-+    // Windows allows one duplication of an output per process.
-+    duplication_.Reset();
-+    static constexpr DXGI_FORMAT kFormats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT,
-+                                               DXGI_FORMAT_B8G8R8A8_UNORM};
-+    _com_error error = output5->DuplicateOutput1(
-+        static_cast<IUnknown*>(device_.d3d_device()), 0, std::size(kFormats),
-+        kFormats, duplication_.GetAddressOf());
-+    if (error.Error() != S_OK || !duplication_) {
-+      problem = "DuplicateOutput1 failed, " +
-+                desktop_capture::utils::ComErrorToString(error);
-+      hdr_converter_.reset();
-+      duplication_.Reset();
-+      error =
-+          output_->DuplicateOutput(static_cast<IUnknown*>(device_.d3d_device()),
-+                                   duplication_.GetAddressOf());
-+      if (error.Error() != S_OK || !duplication_) {
-+        RTC_LOG(LS_WARNING) << "Failed to go back to IDXGIOutput1: "
-+                            << desktop_capture::utils::ComErrorToString(error);
-+        return false;
++    if (!DuplicateOutputAsEightBit()) {
++      return false;
++    }
++    if (desc_.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++      // Auto color management: also scRGB, but 1.0 is the monitor's own white.
++      monitor = "HDR off, composed in scRGB";
++      sdr_white_nits_ = libwebrtc_capture::kScRgbUnitNits;
++      if (PrepareScRgb(&problem)) {
++        // Windows allows one duplication of an output per process.
++        duplication_.Reset();
++        scrgb = DuplicateOutputAsScRgb(&problem);
++        if (!scrgb && !DuplicateOutputAsEightBit()) {
++          return false;
++        }
 +      }
 +    }
-+    memset(&desc_, 0, sizeof(desc_));
-+    duplication_->GetDesc(&desc_);
 +  }
 +
-+  LogCapturePath(device_name_,
-+                 monitor + (hdr_converter_
-+                                ? ", 16 bit float DuplicateOutput1 to sRGB"
-+                                : ", 8 bit DuplicateOutput with wrong colours, "
-+                                  "because: " +
-+                                      problem));
++  std::string path = ", 16 bit float DuplicateOutput1 to sRGB";
++  if (!scrgb) {
++    hdr_converter_.reset();
++    path = ", 8 bit DuplicateOutput";
++    if (!problem.empty()) {
++      path += " with wrong colours, because: " + problem;
++    }
++  }
++  LogCapturePath(device_name_, monitor + path);
++
++  rotation_ = DxgiRotationToRotation(desc_.Rotation);
++  unrotated_size_ = RotateSize(desktop_size(), ReverseRotation(rotation_));
++
 +  return true;
 +}
 +
++bool DxgiOutputDuplicator::DuplicateOutputAsEightBit() {
+   _com_error error =
+       output_->DuplicateOutput(static_cast<IUnknown*>(device_.d3d_device()),
+                                duplication_.GetAddressOf());
+@@ -121,7 +279,6 @@ bool DxgiOutputDuplicator::DuplicateOutput() {
+ 
+   memset(&desc_, 0, sizeof(desc_));
+   duplication_->GetDesc(&desc_);
+-
+   // DXGI_FORMAT_R16G16B16A16_FLOAT is returned for HDR monitor,
+   // DXGI_FORMAT_B8G8R8A8_UNORM for others.
+   if ((desc_.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) &&
+@@ -132,6 +289,53 @@ bool DxgiOutputDuplicator::DuplicateOutput() {
+     return false;
+   }
+ 
++  return HasExpectedSize();
++}
++
++bool DxgiOutputDuplicator::PrepareScRgb(std::string* problem) {
++  eight_bit_after_failures_ = HdrKeepsFailing(device_name_);
++  if (eight_bit_after_failures_) {
++    *problem = "16 bit capture kept failing";
++    return false;
++  }
++  if (!hdr_converter_) {
++    hdr_converter_ = libwebrtc_capture::HdrDesktopConverter::Create(
++        device_.d3d_device(), device_.context(), problem);
++  }
++  return hdr_converter_ != nullptr;
++}
++
++bool DxgiOutputDuplicator::DuplicateOutputAsScRgb(std::string* problem) {
++  RTC_DCHECK(!duplication_);
++  ComPtr<IDXGIOutput5> output5;
++  if (FAILED(output_.As(&output5))) {
++    *problem = "no IDXGIOutput5";
++    return false;
++  }
++  static constexpr DXGI_FORMAT kFormats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT,
++                                             DXGI_FORMAT_B8G8R8A8_UNORM};
++  _com_error error = output5->DuplicateOutput1(
++      static_cast<IUnknown*>(device_.d3d_device()), 0, std::size(kFormats),
++      kFormats, duplication_.GetAddressOf());
++  if (error.Error() != S_OK || !duplication_) {
++    *problem = "DuplicateOutput1 failed, " +
++               desktop_capture::utils::ComErrorToString(error);
++    duplication_.Reset();
++    return false;
++  }
++
++  // The format in here is that of the display mode, not of the images.
++  memset(&desc_, 0, sizeof(desc_));
++  duplication_->GetDesc(&desc_);
++  if (!HasExpectedSize()) {
++    *problem = "DuplicateOutput1 has another size";
++    duplication_.Reset();
++    return false;
++  }
++  return true;
++}
++
++bool DxgiOutputDuplicator::HasExpectedSize() const {
+   if (static_cast<int>(desc_.ModeDesc.Width) != desktop_rect_.width() ||
+       static_cast<int>(desc_.ModeDesc.Height) != desktop_rect_.height()) {
+     RTC_LOG(LS_ERROR)
+@@ -142,11 +346,25 @@ bool DxgiOutputDuplicator::DuplicateOutput() {
+         << " x " << desktop_rect_.height();
+     return false;
+   }
++  return true;
++}
+ 
+-  rotation_ = DxgiRotationToRotation(desc_.Rotation);
+-  unrotated_size_ = RotateSize(desktop_size(), ReverseRotation(rotation_));
 +bool DxgiOutputDuplicator::SdrWhiteLevelChanged() {
 +  const int64_t now = TimeMillis();
 +  if (!hdr_converter_ || !sdr_white_level_ ||
@@ -183,30 +510,45 @@ index 946401a..910d874 100644
 +  const std::optional<float> nits = sdr_white_level_->Read();
 +  return nits && std::abs(*nits - sdr_white_nits_) >= 1.0f;
 +}
-+
+ 
+-  return true;
 +bool DxgiOutputDuplicator::Restart() {
 +  texture_.reset();
 +  duplication_.Reset();
 +  redraw_all_ = true;
 +  return Initialize();
-+}
-+
+ }
+ 
  bool DxgiOutputDuplicator::ReleaseFrame() {
-   RTC_DCHECK(duplication_);
-   _com_error error = duplication_->ReleaseFrame();
-@@ -200,6 +327,11 @@ bool DxgiOutputDuplicator::Duplicate(Context* context,
+@@ -200,6 +418,17 @@ bool DxgiOutputDuplicator::Duplicate(Context* context,
      return false;
    }
  
 +  // A still desktop sends no new image after the slider moved, so ask for one.
-+  if (SdrWhiteLevelChanged() && !Restart()) {
++  if ((SdrWhiteLevelChanged() ||
++       (eight_bit_after_failures_ && IsHdrRetryDue(device_name_))) &&
++      !Restart()) {
 +    return false;
++  }
++
++  if (eight_bit_after_failures_ && !first_frame_seen_) {
++    HistoryOf(device_name_).eight_bit_unproven = true;
 +  }
 +
    DXGI_OUTDUPL_FRAME_INFO frame_info;
    memset(&frame_info, 0, sizeof(frame_info));
    ComPtr<IDXGIResource> resource;
-@@ -220,10 +352,20 @@ bool DxgiOutputDuplicator::Duplicate(Context* context,
+@@ -208,6 +437,9 @@ bool DxgiOutputDuplicator::Duplicate(Context* context,
+   if (error.Error() != S_OK && error.Error() != DXGI_ERROR_WAIT_TIMEOUT) {
+     RTC_LOG(LS_ERROR) << "Failed to capture frame: "
+                       << desktop_capture::utils::ComErrorToString(error);
++    if (hdr_converter_ && !first_frame_seen_) {
++      CountHdrFailure(device_name_);
++    }
+     return false;
+   }
+ 
+@@ -220,10 +452,26 @@ bool DxgiOutputDuplicator::Duplicate(Context* context,
    updated_region.Swap(&context->updated_region);
    if (error.Error() == S_OK && frame_info.AccumulatedFrames > 0 && resource) {
      DetectUpdatedRegion(frame_info, &context->updated_region);
@@ -214,21 +556,45 @@ index 946401a..910d874 100644
 +      context->updated_region.SetRect(GetUntranslatedDesktopRect());
 +    }
      SpreadContextChange(context);
++    // An SDR app in full screen sends 8 bit images, which say nothing about HDR.
++    const bool scrgb = hdr_converter_ && !IsEightBit(resource.Get());
      if (!texture_->CopyFrom(frame_info, resource.Get())) {
-+      if (hdr_converter_) {
-+        ++g_hdr_failures;
++      if (scrgb) {
++        CountHdrFailure(device_name_);
 +      }
        return false;
      }
++    first_frame_seen_ = true;
 +    redraw_all_ = false;
-+    if (hdr_converter_) {
-+      g_hdr_failures = 0;
++    if (scrgb) {
++      HistoryOf(device_name_).hdr_failures = 0;
++      HistoryOf(device_name_).hdr_retry_wait_ms = kFirstHdrRetryMs;
++    } else if (!hdr_converter_) {
++      HistoryOf(device_name_).eight_bit_unproven = false;
 +    }
      updated_region.AddRegion(context->updated_region);
      // TODO(zijiehe): Figure out why clearing context->updated_region() here
      // triggers screen flickering?
+@@ -269,6 +517,17 @@ bool DxgiOutputDuplicator::Duplicate(Context* context,
+     return texture_->Release() && ReleaseFrame();
+   }
+ 
++  if (hdr_converter_ && !first_frame_seen_) {
++    const int64_t now = TimeMillis();
++    if (!first_frame_wait_start_ms_) {
++      first_frame_wait_start_ms_ = now;
++    } else if (now - *first_frame_wait_start_ms_ >= kFirstFrameTimeoutMs) {
++      RTC_LOG(LS_ERROR) << "DuplicateOutput1 never sent a frame.";
++      CountHdrFailure(device_name_);
++      return false;
++    }
++  }
++
+   if (last_frame_) {
+     // No change since last frame or AcquireNextFrame() timed out, we will
+     // export last frame to the target.
 diff --git a/modules/desktop_capture/win/dxgi_output_duplicator.h b/modules/desktop_capture/win/dxgi_output_duplicator.h
-index c12e70e..600b7bf 100644
+index c12e70e..f9d5790 100644
 --- a/modules/desktop_capture/win/dxgi_output_duplicator.h
 +++ b/modules/desktop_capture/win/dxgi_output_duplicator.h
 @@ -23,6 +23,8 @@
@@ -240,14 +606,21 @@ index c12e70e..600b7bf 100644
  #include "modules/desktop_capture/desktop_frame_rotation.h"
  #include "modules/desktop_capture/desktop_geometry.h"
  #include "modules/desktop_capture/desktop_region.h"
-@@ -114,6 +116,17 @@ class DxgiOutputDuplicator {
+@@ -114,6 +116,24 @@ class DxgiOutputDuplicator {
    // Returns false if system does not support IDXGIOutputDuplication.
    bool DuplicateOutput();
  
-+  // DuplicateOutput() hands an HDR desktop over as 8 bit linear light cut at 80
-+  // nits. This asks for the scRGB image instead, to convert it properly, and
-+  // keeps the 8 bit one when that fails. Returns false if neither works.
-+  bool DuplicateOutputAsScRgb();
++  // The two ways DuplicateOutput() can take. IDXGIOutput1 hands an HDR desktop
++  // over as 8 bit linear light cut at 80 nits, so such a monitor is asked for
++  // its scRGB image through IDXGIOutput5 instead, to convert it properly. Both
++  // need `duplication_` to be empty; the scRGB one leaves it so on failure.
++  bool DuplicateOutputAsEightBit();
++  bool DuplicateOutputAsScRgb(std::string* problem);
++
++  // Sets up `hdr_converter_` unless scRGB capture is known not to work here.
++  bool PrepareScRgb(std::string* problem);
++
++  bool HasExpectedSize() const;
 +
 +  // Whether the user moved the SDR brightness slider of this HDR monitor.
 +  bool SdrWhiteLevelChanged();
@@ -258,7 +631,7 @@ index c12e70e..600b7bf 100644
    // Returns a DesktopRect with the same size of desktop_size(), but translated
    // by offset.
    DesktopRect GetTranslatedDesktopRect(DesktopVector offset) const;
-@@ -137,6 +150,13 @@ class DxgiOutputDuplicator {
+@@ -137,6 +157,17 @@ class DxgiOutputDuplicator {
    Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
    DXGI_OUTDUPL_DESC desc_;
    std::vector<uint8_t> metadata_;
@@ -269,11 +642,15 @@ index c12e70e..600b7bf 100644
 +  float sdr_white_nits_ = 0.0f;
 +  int64_t sdr_white_checked_ms_ = 0;
 +  bool redraw_all_ = false;
++  bool eight_bit_after_failures_ = false;
++  // About the first image after each Initialize().
++  bool first_frame_seen_ = false;
++  std::optional<int64_t> first_frame_wait_start_ms_;
    std::unique_ptr<DxgiTexture> texture_;
    Rotation rotation_;
    DesktopSize unrotated_size_;
 diff --git a/modules/desktop_capture/win/dxgi_texture_staging.cc b/modules/desktop_capture/win/dxgi_texture_staging.cc
-index e9e57f7..a67a6c8 100644
+index e9e57f7..d74f32d 100644
 --- a/modules/desktop_capture/win/dxgi_texture_staging.cc
 +++ b/modules/desktop_capture/win/dxgi_texture_staging.cc
 @@ -33,6 +33,14 @@ namespace webrtc {
@@ -299,7 +676,7 @@ index e9e57f7..a67a6c8 100644
 +    D3D11_TEXTURE2D_DESC desc = {0};
 +    texture->GetDesc(&desc);
 +    // A full screen SDR app can still deliver its own 8 bit image.
-+    if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
 +      texture = hdr_converter_->Convert(texture, sdr_white_nits_);
 +      if (!texture) {
 +        RTC_LOG(LS_ERROR) << "Failed to convert an HDR desktop image.";
@@ -345,3 +722,79 @@ index 58a3d0f..40f1120 100644
    Microsoft::WRL::ComPtr<ID3D11Texture2D> stage_;
    Microsoft::WRL::ComPtr<IDXGISurface> surface_;
  };
+diff --git a/modules/desktop_capture/win/screen_capturer_win_directx.cc b/modules/desktop_capture/win/screen_capturer_win_directx.cc
+index e2e6749..f04caf0 100644
+--- a/modules/desktop_capture/win/screen_capturer_win_directx.cc
++++ b/modules/desktop_capture/win/screen_capturer_win_directx.cc
+@@ -144,7 +144,7 @@ void ScreenCapturerWinDirectx::CaptureFrame() {
+   // Note that the [] operator will create the ScreenCaptureFrameQueue if it
+   // doesn't exist, so this is safe.
+   ScreenCaptureFrameQueue<DxgiFrame>& frames =
+-      frame_queue_map_[current_screen_id_];
++      frame_queue_map_[current_device_name_];
+ 
+   frames.MoveToNextFrame();
+ 
+@@ -154,11 +154,11 @@ void ScreenCapturerWinDirectx::CaptureFrame() {
+   }
+ 
+   DxgiDuplicatorController::Result result;
+-  if (current_screen_id_ == kFullDesktopScreenId) {
++  if (current_device_name_.empty()) {
+     result = controller_->Duplicate(frames.current_frame());
+   } else {
+     result = controller_->DuplicateMonitor(frames.current_frame(),
+-                                           current_screen_id_);
++                                           current_device_name_);
+   }
+ 
+   using DuplicateResult = DxgiDuplicatorController::Result;
+@@ -187,7 +187,7 @@ void ScreenCapturerWinDirectx::CaptureFrame() {
+       break;
+     }
+     case DuplicateResult::INVALID_MONITOR_ID: {
+-      RTC_LOG(LS_ERROR) << "Invalid monitor id " << current_screen_id_;
++      RTC_LOG(LS_ERROR) << "Invalid monitor " << current_device_name_;
+       callback_->OnCaptureResult(Result::ERROR_PERMANENT, nullptr);
+       break;
+     }
+@@ -234,7 +234,7 @@ bool ScreenCapturerWinDirectx::GetSourceList(SourceList* sources) {
+ 
+ bool ScreenCapturerWinDirectx::SelectSource(SourceId id) {
+   if (id == kFullDesktopScreenId) {
+-    current_screen_id_ = id;
++    current_device_name_.clear();
+     return true;
+   }
+ 
+@@ -249,7 +249,7 @@ bool ScreenCapturerWinDirectx::SelectSource(SourceId id) {
+     return false;
+   }
+ 
+-  current_screen_id_ = index;
++  current_device_name_ = device_names[index];
+   return true;
+ }
+ 
+diff --git a/modules/desktop_capture/win/screen_capturer_win_directx.h b/modules/desktop_capture/win/screen_capturer_win_directx.h
+index 9bc0953..371fa0e 100644
+--- a/modules/desktop_capture/win/screen_capturer_win_directx.h
++++ b/modules/desktop_capture/win/screen_capturer_win_directx.h
+@@ -94,13 +94,14 @@ class RTC_EXPORT ScreenCapturerWinDirectx : public DesktopCapturer {
+   // The underlying DxgiDuplicators may retain a reference to the frames that
+   // we ask them to duplicate so that they can continue returning valid frames
+   // in the event that the target has not been updated. Thus, we need to ensure
+-  // that we have a separate frame queue for each source id, so that these held
++  // that we have a separate frame queue for each monitor, so that these held
+   // frames don't get overwritten with the data from another Duplicator/monitor.
+-  std::unordered_map<SourceId, ScreenCaptureFrameQueue<DxgiFrame>>
++  std::unordered_map<std::string, ScreenCaptureFrameQueue<DxgiFrame>>
+       frame_queue_map_;
+   std::unique_ptr<SharedMemoryFactory> shared_memory_factory_;
+   Callback* callback_ = nullptr;
+-  SourceId current_screen_id_ = kFullDesktopScreenId;
++  // Empty for the full desktop.
++  std::string current_device_name_;
+ };
+ 
+ }  // namespace webrtc

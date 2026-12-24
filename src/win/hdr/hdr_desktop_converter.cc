@@ -64,15 +64,38 @@ pD3DCompile LoadCompiler() {
   return compile;
 }
 
-HRESULT Compile(const std::string& source, const char* target, ID3DBlob** out) {
+// Shader bytecode, or why there is none.
+struct Shader {
+  ComPtr<ID3DBlob> code;
+  HRESULT result = E_FAIL;
+};
+
+Shader Compile(const std::string& source, const char* target) {
+  Shader shader;
   const pD3DCompile compile = LoadCompiler();
   if (!compile) {
-    return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    shader.result = HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    return shader;
   }
   ComPtr<ID3DBlob> messages;
-  return compile(source.data(), source.size(), nullptr, nullptr, nullptr,
-                 "main", target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out,
-                 &messages);
+  shader.result =
+      compile(source.data(), source.size(), nullptr, nullptr, nullptr, "main",
+              target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader.code,
+              &messages);
+  return shader;
+}
+
+// Kept for good: every display mode change builds new converters.
+const Shader& VertexShader() {
+  static const auto* const shader =
+      new Shader(Compile(kVertexShader, "vs_4_0"));
+  return *shader;
+}
+
+const Shader& PixelShader() {
+  static const auto* const shader = new Shader(Compile(
+      std::string(hdr_math::kHdrMathHlsl) + kPixelShaderMain, "ps_4_0"));
+  return *shader;
 }
 
 }  // namespace
@@ -101,23 +124,22 @@ bool HdrDesktopConverter::Initialize(std::string* error) {
     *error = "the GPU is below Direct3D 10";
     return false;
   }
-  ComPtr<ID3DBlob> code;
-  HRESULT hr = Compile(kVertexShader, "vs_4_0", &code);
+  const Shader& vertex = VertexShader();
+  HRESULT hr = vertex.result;
   if (SUCCEEDED(hr)) {
-    hr = device_->CreateVertexShader(code->GetBufferPointer(),
-                                     code->GetBufferSize(), nullptr,
+    hr = device_->CreateVertexShader(vertex.code->GetBufferPointer(),
+                                     vertex.code->GetBufferSize(), nullptr,
                                      &vertex_shader_);
   }
   if (FAILED(hr)) {
     *error = Failure("vertex shader", hr);
     return false;
   }
-  code.Reset();
-  hr = Compile(std::string(hdr_math::kHdrMathHlsl) + kPixelShaderMain,
-               "ps_4_0", &code);
+  const Shader& pixel = PixelShader();
+  hr = pixel.result;
   if (SUCCEEDED(hr)) {
-    hr = device_->CreatePixelShader(code->GetBufferPointer(),
-                                    code->GetBufferSize(), nullptr,
+    hr = device_->CreatePixelShader(pixel.code->GetBufferPointer(),
+                                    pixel.code->GetBufferSize(), nullptr,
                                     &pixel_shader_);
   }
   if (FAILED(hr)) {

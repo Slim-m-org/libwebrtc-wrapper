@@ -27,6 +27,8 @@
 #include "third_party/libyuv/include/libyuv.h"
 #ifdef WEBRTC_WIN
 #include "modules/desktop_capture/win/window_capture_utils.h"
+#include "src/same_monitor_capturer.h"
+#include "src/win/display_monitors.h"
 #if defined(RTC_ENABLE_WIN_WGC)
 #include <windows.foundation.metadata.h>
 #include <windows.graphics.capture.h>
@@ -52,6 +54,19 @@ RTCDesktopCapturerOptions OptionsWithCursor(bool show_cursor) {
   RTCDesktopCapturerOptions options;
   options.show_cursor = show_cursor;
   return options;
+}
+
+std::unique_ptr<webrtc::DesktopCapturer> CreateScreenCapturer(
+    const webrtc::DesktopCaptureOptions& options) {
+#ifdef WEBRTC_WIN
+  return std::make_unique<SameMonitorCapturer>(
+      [options] {
+        return webrtc::DesktopCapturer::CreateScreenCapturer(options);
+      },
+      std::make_unique<libwebrtc_capture::DisplayMonitors>());
+#else
+  return webrtc::DesktopCapturer::CreateScreenCapturer(options);
+#endif
 }
 
 #if defined(WEBRTC_WIN) && defined(RTC_ENABLE_WIN_WGC)
@@ -208,10 +223,10 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
     if (type == kScreen) {
       if (showCursor) {
         capturer_ = std::make_unique<webrtc::DesktopAndCursorComposer>(
-            webrtc::DesktopCapturer::CreateScreenCapturer(options_), options_);
+            CreateScreenCapturer(options_), options_);
       } else {
         capturer_ = webrtc::DesktopAndCursorComposer::CreateWithoutMouseCursorMonitor(
-                webrtc::DesktopCapturer::CreateScreenCapturer(options_));
+                CreateScreenCapturer(options_));
       }
     } else {
       capturer_ = std::make_unique<webrtc::DesktopAndCursorComposer>(

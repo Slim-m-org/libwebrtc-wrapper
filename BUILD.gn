@@ -342,7 +342,12 @@ rtc_shared_library("libwebrtc") {
       "../modules/desktop_capture",
     ]
     if (is_win) {
+      sources += [
+        "src/same_monitor_capturer.cc",
+        "src/same_monitor_capturer.h",
+      ]
       deps += [
+        ":hdr_screen_capture",
         "../rtc_base/win:get_activation_factory",
         "../rtc_base/win:hstring",
         "../rtc_base/win:scoped_com_initializer",
@@ -365,6 +370,9 @@ if (is_win) {
   rtc_library("hdr_screen_capture") {
     sources = [
       "src/hdr_tone_map.h",
+      "src/monitor_list.h",
+      "src/win/display_monitors.cc",
+      "src/win/display_monitors.h",
       "src/win/hdr/hdr_desktop_converter.cc",
       "src/win/hdr/hdr_desktop_converter.h",
       "src/win/hdr/hdr_display.cc",
@@ -410,14 +418,23 @@ rtc_test("libwebrtc_cpp_api_unittests") {
     "//test:test_main",
   ]
 
+  if (libwebrtc_desktop_capture) {
+    sources += [
+      "src/monitor_list.h",
+      "src/same_monitor_capturer.cc",
+      "src/same_monitor_capturer.h",
+      "test/same_monitor_capturer.test.cc",
+    ]
+    deps += [ "../modules/desktop_capture" ]
+  }
+
   if (is_win && libwebrtc_desktop_capture) {
     sources += [
+      "test/display_monitors.test.cc",
+      "test/fake_dxgi_monitor.h",
       "test/hdr_desktop_converter.test.cc",
       "test/hdr_screen_capture.test.cc",
     ]
-    deps += [
-      ":hdr_screen_capture",
-      "../modules/desktop_capture",
-    ]
+    deps += [ ":hdr_screen_capture" ]
   }
 }
