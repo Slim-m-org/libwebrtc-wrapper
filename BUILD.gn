@@ -426,6 +426,10 @@ rtc_test("libwebrtc_cpp_api_unittests") {
       "test/same_monitor_capturer.test.cc",
     ]
     deps += [ "../modules/desktop_capture" ]
+    if (is_linux) {
+      # desktop_capturer.h includes gio headers there.
+      configs += [ ":gio" ]
+    }
   }
 
   if (is_win && libwebrtc_desktop_capture) {
