@@ -185,9 +185,9 @@ TEST_F(HdrScreenCaptureTest, FailuresEndInEightBit) {
   for (int failure = 1; failure <= 3; ++failure) {
     Start();
     EXPECT_FALSE(Capture()) << failure;
-    // Several at once are one failure.
+    // Several at once are one failure, so only the third round ends in 8 bits.
     Start();
-    EXPECT_FALSE(Capture()) << failure;
+    EXPECT_EQ(Capture(), failure == 3) << failure;
     if (failure == 2) {
       // An 8 bit image in between proves nothing about HDR.
       monitor_.sdr_app_full_screen = true;
