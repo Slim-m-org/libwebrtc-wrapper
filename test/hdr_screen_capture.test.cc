@@ -453,8 +453,7 @@ std::optional<WindowsScreen> FirstWindowsScreen() {
                        std::wstring(names[0].begin(), names[0].end())};
 }
 
-// Before the next test, which has the same screen duplicated.
-TEST_F(HdrTwoMonitorsTest, NeverDuplicatedScreenLeavesTheOthersAlone) {
+TEST_F(HdrTwoMonitorsTest, NeverDuplicatedScreenRarelyDisturbsTheOthers) {
   const std::optional<WindowsScreen> screen = FirstWindowsScreen();
   if (!screen) {
     GTEST_SKIP() << "This Windows has no screen.";
@@ -475,7 +474,8 @@ TEST_F(HdrTwoMonitorsTest, NeverDuplicatedScreenLeavesTheOthersAlone) {
     interruptions += right_.eight_bit_requests > before ? 1 : 0;
     clock_.Pass(1000);
   }
-  EXPECT_EQ(interruptions, 4);
+  // At 0, 3, 9, 21, 45 and 93 seconds, then once a minute.
+  EXPECT_EQ(interruptions, 14);
 }
 
 TEST_F(HdrTwoMonitorsTest, ScreenIsSelectedBeforeItCanBeDuplicated) {

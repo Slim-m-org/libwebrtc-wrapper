@@ -3,7 +3,9 @@
 
 #include "src/same_monitor_capturer.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -42,6 +44,12 @@ struct Screen {
   std::wstring mode = L"1920x1080 at 0,0";
 };
 
+// As in webrtc's patched DxgiDuplicatorController.
+struct Missing {
+  int64_t look_at_ms;
+  int64_t wait_ms = 3000;
+};
+
 struct Desktop {
   std::vector<Screen> screens;
   // Whether Windows tells the paths, and the device ids.
@@ -54,9 +62,10 @@ struct Desktop {
   // The monitors that DXGI cannot duplicate now.
   std::wstring without_dxgi = L"";
   // What webrtc's DXGI controller, one for all capturers, found when it last
-  // looked, and when it looks next for a name it does not have.
+  // looked, and when it looks next for each name it does not have.
   std::optional<std::vector<Screen>> loaded = std::nullopt;
-  int64_t look_at_ms = 0;
+  std::map<std::wstring, Missing> missing = {};
+  int reloads = 0;
 };
 
 class FakeMonitors : public MonitorList {
@@ -160,6 +169,8 @@ class FakeCapturer : public webrtc::DesktopCapturer {
     return 0;
   }
 
+  const std::wstring& name() const { return name_; }
+
   Desktop* const desktop_;
 
  private:
@@ -193,13 +204,23 @@ class FakeDxgi : public FakeCapturer {
       Load();
     }
     const wchar_t monitor = Find(*desktop_->loaded);
+    if (monitor) {
+      desktop_->missing.erase(name());
+    }
     if (monitor && IsAvailable(monitor)) {
       Send(monitor, webrtc::DesktopCapturerId::kScreenCapturerWinDirectx);
       return;
     }
-    if (monitor || webrtc::TimeMillis() >= desktop_->look_at_ms) {
+    const int64_t now = webrtc::TimeMillis();
+    if (monitor) {
       desktop_->loaded.reset();
-      desktop_->look_at_ms = webrtc::TimeMillis() + 3000;
+    } else if (Missing& missing =
+                   desktop_->missing.try_emplace(name(), Missing{now})
+                       .first->second;
+               now >= missing.look_at_ms) {
+      missing.look_at_ms = now + missing.wait_ms;
+      missing.wait_ms = std::min<int64_t>(2 * missing.wait_ms, 60000);
+      desktop_->loaded.reset();
     }
     Fail();
   }
@@ -234,7 +255,8 @@ class SameMonitorCapturerTest : public ::testing::Test,
             std::make_unique<FakeGdi>(&desktop_)),
         std::make_unique<FakeMonitors>(&desktop_), [this] {
           desktop_.loaded.reset();
-          desktop_.look_at_ms = 0;
+          desktop_.missing.clear();
+          ++desktop_.reloads;
         });
     ASSERT_TRUE(capturer_->SelectSource(index));
     capturer_->Start(this);
@@ -356,6 +378,21 @@ TEST_F(SameMonitorCapturerTest, OnlyScreenWithoutIdentityGoesOnAtAChange) {
   EXPECT_EQ(Capture(), 'A');
 }
 
+TEST_F(SameMonitorCapturerTest, OnlyScreenWithoutIdentityIsFollowed) {
+  desktop_.readable = false;
+  desktop_.has_ids = false;
+  Share({{L"1", L"A"}}, 0);
+  EXPECT_EQ(Capture(), 'A');
+  desktop_.screens = {{L"2", L"A"}};
+  EXPECT_EQ(Capture(), kPaused);
+  for (int i = 0; i < 10; ++i) {
+    SCOPED_TRACE(i);
+    clock_.Pass(500);
+    EXPECT_EQ(Capture(), 'A');
+  }
+  EXPECT_EQ(desktop_.reloads, 1);
+}
+
 TEST_F(SameMonitorCapturerTest, OneOfSeveralWithoutIdentityPausesAtAChange) {
   desktop_.readable = false;
   desktop_.has_ids = false;
@@ -402,14 +439,15 @@ TEST_F(SameMonitorCapturerTest, NewNameGetsDxgiOnceItIsReady) {
   desktop_.screens = {{L"1", L"B"}, {L"3", L"A"}};
   desktop_.without_dxgi = L"A";
   EXPECT_EQ(Capture(), kPaused);
-  for (int i = 0; i < 100; ++i) {
+  for (int i = 0; i < 400; ++i) {
     SCOPED_TRACE(i);
     clock_.Pass(500);
     EXPECT_EQ(Capture(), 'A');
     EXPECT_FALSE(from_dxgi_);
   }
   desktop_.without_dxgi = L"";
-  for (int i = 0; i < 7; ++i) {
+  // It looks once a minute by now.
+  for (int i = 0; i < 122; ++i) {
     SCOPED_TRACE(i);
     clock_.Pass(500);
     EXPECT_EQ(Capture(), 'A');

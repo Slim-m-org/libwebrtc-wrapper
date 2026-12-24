@@ -25,7 +25,7 @@ namespace libwebrtc {
 //
 // A monitor is known by its path, else by its device id. Where Windows gives
 // neither, a share goes on until any screen changes, and past that when there
-// was and is only one, still of that name.
+// was and is only one, whatever its name.
 //
 // Has only what RTCDesktopCapturerImpl uses of webrtc::DesktopCapturer.
 class SameMonitorCapturer final : public webrtc::DesktopCapturer,

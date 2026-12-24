@@ -139,7 +139,7 @@ bool SameMonitorCapturer::IsStillThere(const ActiveMonitors& active,
   if (match == Match::kUnknown && state != checked_state_) {
     const bool identified = !paths_.empty() || !device_ids_.empty();
     if (identified || !was_only_screen_ ||
-        monitors_->ScreenNames().size() != 1) {
+        monitors_->ScreenNames() != std::vector<std::wstring>{name_}) {
       return false;
     }
   }
@@ -184,10 +184,13 @@ bool SameMonitorCapturer::Resume() {
     // Names may have moved on since the list was read: check the next frame.
     checked_ms_ = now - kCheckIntervalMs;
   }
-  reload_();
   const std::optional<int> index = monitors_->IndexOf(name_);
+  if (!index) {
+    return false;
+  }
+  reload_();
   // After a failed selection it would capture the whole desktop.
-  if (!index || !capturer_->SelectSource(*index)) {
+  if (!capturer_->SelectSource(*index)) {
     RTC_LOG(LS_WARNING) << "Screen share cannot select its monitor.";
     return false;
   }
@@ -202,7 +205,12 @@ std::optional<std::wstring> SameMonitorCapturer::FindMonitor() {
   if (IsStillThere(active, state)) {
     return name_;
   }
-  for (const std::wstring& name : monitors_->ScreenNames()) {
+  const std::vector<std::wstring> names = monitors_->ScreenNames();
+  if (was_only_screen_ && names.size() == 1 && paths_.empty() &&
+      device_ids_.empty()) {
+    return names[0];
+  }
+  for (const std::wstring& name : names) {
     if (Compare(name, active) == Match::kYes) {
       return name;
     }
