@@ -38,9 +38,9 @@ TEST(SameMonitorListTest, RealListsAgree) {
       ++with_ids;
     }
   }
-  std::cout << monitors.ScreenCount() << " screens, paths "
+  std::cout << monitors.ScreenNames().size() << " screens, paths "
             << (active ? "readable" : "unreadable") << "\n";
-  if (monitors.ScreenCount() == 0) {
+  if (monitors.ScreenNames().empty()) {
     EXPECT_EQ(with_ids, 0);
   }
   if (active) {

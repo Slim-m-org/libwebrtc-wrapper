@@ -40,7 +40,8 @@ class MonitorList {
   // Changes when |gdi_name| gets another monitor or mode.
   virtual std::wstring StateOf(const std::wstring& gdi_name) const = 0;
 
-  virtual int ScreenCount() const = 0;
+  // The names of the screens in use.
+  virtual std::vector<std::wstring> ScreenNames() const = 0;
 };
 
 }  // namespace libwebrtc_capture

@@ -19,8 +19,10 @@
 #include "modules/desktop_capture/shared_desktop_frame.h"
 #include "modules/desktop_capture/win/d3d_device.h"
 #include "modules/desktop_capture/win/dxgi_context.h"
+#include "modules/desktop_capture/win/dxgi_duplicator_controller.h"
 #include "modules/desktop_capture/win/dxgi_output_duplicator.h"
 #include "modules/desktop_capture/win/screen_capturer_win_directx.h"
+#include "modules/desktop_capture/win/screen_capture_utils.h"
 #include "rtc_base/system_time.h"
 #include "rtc_base/time_utils.h"
 #include "src/monitor_list.h"
@@ -366,6 +368,10 @@ class Share {
            capturer_.SelectSource(sources[index].id);
   }
 
+  bool SelectId(webrtc::DesktopCapturer::SourceId id) {
+    return capturer_.SelectSource(id);
+  }
+
   int Capture() {
     colour_.value = 0;
     capturer_.CaptureFrame();
@@ -431,6 +437,71 @@ TEST_F(HdrTwoMonitorsTest, LostMonitorIsNeverReplacedByTheOther) {
   EXPECT_EQ(right.Capture(), 40);
 }
 
+// A screen that Windows itself lists.
+struct WindowsScreen {
+  webrtc::DesktopCapturer::SourceId id;
+  std::wstring name;
+};
+
+std::optional<WindowsScreen> FirstWindowsScreen() {
+  webrtc::DesktopCapturer::SourceList screens;
+  std::vector<std::string> names;
+  if (!webrtc::GetScreenList(&screens, &names) || screens.empty()) {
+    return std::nullopt;
+  }
+  return WindowsScreen{screens[0].id,
+                       std::wstring(names[0].begin(), names[0].end())};
+}
+
+// Before the next test, which has the same screen duplicated.
+TEST_F(HdrTwoMonitorsTest, NeverDuplicatedScreenLeavesTheOthersAlone) {
+  const std::optional<WindowsScreen> screen = FirstWindowsScreen();
+  if (!screen) {
+    GTEST_SKIP() << "This Windows has no screen.";
+  }
+  left_.name = screen->name;
+  left_.refuse_all = true;
+  Share left;
+  Share right;
+  ASSERT_TRUE(right.Select(0));
+  EXPECT_EQ(right.Capture(), 40);
+  ASSERT_TRUE(left.SelectId(screen->id));
+  int interruptions = 0;
+  for (int second = 0; second < 600; ++second) {
+    SCOPED_TRACE(second);
+    const int before = right_.eight_bit_requests;
+    EXPECT_EQ(left.Capture(), kTemporaryError);
+    EXPECT_EQ(right.Capture(), 40);
+    interruptions += right_.eight_bit_requests > before ? 1 : 0;
+    clock_.Pass(1000);
+  }
+  EXPECT_EQ(interruptions, 4);
+}
+
+TEST_F(HdrTwoMonitorsTest, ScreenIsSelectedBeforeItCanBeDuplicated) {
+  const std::optional<WindowsScreen> screen = FirstWindowsScreen();
+  if (!screen) {
+    GTEST_SKIP() << "This Windows has no screen.";
+  }
+  left_.name = screen->name;
+  left_.refuse_all = true;
+  Share right;
+  ASSERT_TRUE(right.Select(0));
+  EXPECT_EQ(right.Capture(), 40);
+  Share left;
+  ASSERT_TRUE(left.SelectId(screen->id));
+  EXPECT_EQ(left.Capture(), kTemporaryError);
+
+  left_.refuse_all = false;
+  int colour = 0;
+  for (int second = 0; second < 5 && colour != 10; ++second) {
+    clock_.Pass(1000);
+    colour = left.Capture();
+    EXPECT_EQ(right.Capture(), 40) << second;
+  }
+  EXPECT_EQ(colour, 10);
+}
+
 // The made up monitors as Windows would list them.
 class FakeMonitorList : public libwebrtc_capture::MonitorList {
  public:
@@ -459,8 +530,12 @@ class FakeMonitorList : public libwebrtc_capture::MonitorList {
   std::vector<std::wstring> DeviceIdsOf(const std::wstring&) const override {
     return {};
   }
-  int ScreenCount() const override {
-    return static_cast<int>(monitors_.size());
+  std::vector<std::wstring> ScreenNames() const override {
+    std::vector<std::wstring> names;
+    for (const Monitor* monitor : monitors_) {
+      names.push_back(monitor->name);
+    }
+    return names;
   }
   std::wstring StateOf(const std::wstring& name) const override {
     const std::optional<int> index = IndexOf(name);
@@ -483,13 +558,12 @@ TEST_F(HdrTwoMonitorsTest, SwappedNamesDoNotSwapTheShare) {
   }
   ASSERT_EQ(sources.size(), 2u);
   libwebrtc::SameMonitorCapturer share(
-      [] {
-        return std::make_unique<webrtc::ScreenCapturerWinDirectx>(
-            webrtc::DesktopCaptureOptions::CreateDefault());
-      },
+      std::make_unique<webrtc::ScreenCapturerWinDirectx>(
+          webrtc::DesktopCaptureOptions::CreateDefault()),
       std::make_unique<FakeMonitorList>(
           std::vector<const Monitor*>{&left_, &right_},
-          static_cast<int>(sources[0].id)));
+          static_cast<int>(sources[0].id)),
+      [] { webrtc::DxgiDuplicatorController::Instance()->Reload(); });
   ASSERT_TRUE(share.SelectSource(sources[0].id));
   share.Start(&colour);
   share.CaptureFrame();

@@ -69,10 +69,10 @@ index aeb9d18..68e23a3 100644
    // Instances of D3dDevice should only be created by EnumDevices() static
    // function.
 diff --git a/modules/desktop_capture/win/dxgi_duplicator_controller.cc b/modules/desktop_capture/win/dxgi_duplicator_controller.cc
-index a140029..34de89d 100644
+index a140029..90b0915 100644
 --- a/modules/desktop_capture/win/dxgi_duplicator_controller.cc
 +++ b/modules/desktop_capture/win/dxgi_duplicator_controller.cc
-@@ -40,6 +40,11 @@ namespace {
+@@ -40,6 +40,13 @@ namespace {
  
  constexpr DWORD kInvalidSessionId = 0xFFFFFFFF;
  
@@ -80,11 +80,13 @@ index a140029..34de89d 100644
 +// interrupts the capture of all the others.
 +constexpr int64_t kMissingMonitorRetryMs = 3000;
 +constexpr int64_t kMaxMissingMonitorRetryMs = 60000;
++// For a monitor that was never there, as on an adapter without duplication.
++constexpr int kMaxLooksForUnknownMonitor = 4;
 +
  DWORD GetCurrentSessionId() {
    DWORD session_id = kInvalidSessionId;
    if (!::ProcessIdToSessionId(::GetCurrentProcessId(), &session_id)) {
-@@ -130,14 +135,14 @@ bool DxgiDuplicatorController::RetrieveD3dInfo(D3dInfo* info) {
+@@ -130,14 +137,14 @@ bool DxgiDuplicatorController::RetrieveD3dInfo(D3dInfo* info) {
  
  DxgiDuplicatorController::Result DxgiDuplicatorController::Duplicate(
      DxgiFrame* frame) {
@@ -103,7 +105,7 @@ index a140029..34de89d 100644
  }
  
  DesktopVector DxgiDuplicatorController::system_dpi() {
-@@ -168,7 +173,7 @@ bool DxgiDuplicatorController::GetDeviceNames(
+@@ -168,7 +175,7 @@ bool DxgiDuplicatorController::GetDeviceNames(
  
  DxgiDuplicatorController::Result DxgiDuplicatorController::DoDuplicate(
      DxgiFrame* frame,
@@ -112,7 +114,15 @@ index a140029..34de89d 100644
    RTC_DCHECK(frame);
    MutexLock lock(&mutex_);
  
-@@ -200,6 +205,28 @@ DxgiDuplicatorController::Result DxgiDuplicatorController::DoDuplicate(
+@@ -186,6 +193,7 @@ DxgiDuplicatorController::Result DxgiDuplicatorController::DoDuplicate(
+   // IDXGIOutputDuplication::GetDesc() can detect the resolution change without
+   // reinitialization.
+   if (display_configuration_monitor_.IsChanged(frame->source_id_)) {
++    missing_monitors_.clear();
+     Deinitialize();
+   }
+ 
+@@ -200,6 +208,32 @@ DxgiDuplicatorController::Result DxgiDuplicatorController::DoDuplicate(
      return Result::INITIALIZATION_FAILED;
    }
  
@@ -126,7 +136,10 @@ index a140029..34de89d 100644
 +              .try_emplace(device_name,
 +                           MissingMonitor{now, kMissingMonitorRetryMs})
 +              .first->second;
-+      if (now >= missing.retry_at_ms) {
++      if (now >= missing.retry_at_ms &&
++          (missing.looks < kMaxLooksForUnknownMonitor ||
++           duplicated_monitors_.contains(device_name))) {
++        ++missing.looks;
 +        RTC_LOG(LS_WARNING) << device_name << " cannot be duplicated now.";
 +        missing.retry_at_ms = now + missing.wait_ms;
 +        missing.wait_ms =
@@ -136,12 +149,31 @@ index a140029..34de89d 100644
 +      return Result::INITIALIZATION_FAILED;
 +    }
 +    missing_monitors_.erase(device_name);
++    duplicated_monitors_.insert(device_name);
 +  }
 +
    if (!frame->Prepare(SelectedDesktopSize(monitor_id), monitor_id)) {
      return Result::FRAME_PREPARE_FAILED;
    }
-@@ -460,6 +487,14 @@ void DxgiDuplicatorController::GetDeviceNamesUnlocked(
+@@ -223,11 +257,16 @@ DxgiDuplicatorController::Result DxgiDuplicatorController::DoDuplicate(
+   return Result::DUPLICATION_FAILED;
+ }
+ 
+-void DxgiDuplicatorController::Unload() {
++void DxgiDuplicatorController::Reload() {
+   MutexLock lock(&mutex_);
++  missing_monitors_.clear();
+   Deinitialize();
+ }
+ 
++void DxgiDuplicatorController::Unload() {
++  Reload();
++}
++
+ void DxgiDuplicatorController::Unregister(const Context* const context) {
+   MutexLock lock(&mutex_);
+   if (ContextExpired(context)) {
+@@ -460,6 +499,14 @@ void DxgiDuplicatorController::GetDeviceNamesUnlocked(
    }
  }
  
@@ -157,18 +189,20 @@ index a140029..34de89d 100644
      int monitor_id) const {
    if (monitor_id < 0) {
 diff --git a/modules/desktop_capture/win/dxgi_duplicator_controller.h b/modules/desktop_capture/win/dxgi_duplicator_controller.h
-index c1b8254..476cab1 100644
+index c1b8254..7b029b3 100644
 --- a/modules/desktop_capture/win/dxgi_duplicator_controller.h
 +++ b/modules/desktop_capture/win/dxgi_duplicator_controller.h
-@@ -15,6 +15,7 @@
+@@ -15,7 +15,9 @@
  
  #include <atomic>
  #include <cstdint>
 +#include <map>
  #include <optional>
++#include <set>
  #include <string>
  #include <vector>
-@@ -107,11 +108,13 @@ class RTC_EXPORT DxgiDuplicatorController {
+ 
+@@ -107,11 +109,17 @@ class RTC_EXPORT DxgiDuplicatorController {
    // synchronize them manually. We should find a way to do it.
    Result Duplicate(DxgiFrame* frame);
  
@@ -183,10 +217,14 @@ index c1b8254..476cab1 100644
    // |SharedDesktopFrame|.
 -  Result DuplicateMonitor(DxgiFrame* frame, int monitor_id);
 +  Result DuplicateMonitor(DxgiFrame* frame, const std::string& device_name);
++
++  // Looks at the monitors anew before the next capture. For callers that know
++  // that Windows has renamed or changed them.
++  void Reload();
  
    // Returns dpi of current system. Returns an empty DesktopVector if system
    // does not support DXGI based capturer.
-@@ -148,11 +151,15 @@ class RTC_EXPORT DxgiDuplicatorController {
+@@ -148,11 +156,15 @@ class RTC_EXPORT DxgiDuplicatorController {
    void AddRef();
    void Release();
  
@@ -204,7 +242,7 @@ index c1b8254..476cab1 100644
  
    // Unload all the DXGI components and releases the resources. This function
    // wraps Deinitialize() with `mutex_`.
-@@ -263,6 +270,14 @@ class RTC_EXPORT DxgiDuplicatorController {
+@@ -263,6 +275,17 @@ class RTC_EXPORT DxgiDuplicatorController {
        RTC_GUARDED_BY(mutex_);
    // A number to indicate how many successful duplications have been performed.
    uint32_t succeeded_duplications_ RTC_GUARDED_BY(mutex_) = 0;
@@ -213,9 +251,12 @@ index c1b8254..476cab1 100644
 +  struct MissingMonitor {
 +    int64_t retry_at_ms;
 +    int64_t wait_ms;
++    int looks = 0;
 +  };
 +  std::map<std::string, MissingMonitor> missing_monitors_
 +      RTC_GUARDED_BY(mutex_);
++  // The names that could be duplicated at some time.
++  std::set<std::string> duplicated_monitors_ RTC_GUARDED_BY(mutex_);
  };
  
  }  // namespace webrtc
@@ -723,10 +764,26 @@ index 58a3d0f..40f1120 100644
    Microsoft::WRL::ComPtr<IDXGISurface> surface_;
  };
 diff --git a/modules/desktop_capture/win/screen_capturer_win_directx.cc b/modules/desktop_capture/win/screen_capturer_win_directx.cc
-index e2e6749..f04caf0 100644
+index e2e6749..dc73202 100644
 --- a/modules/desktop_capture/win/screen_capturer_win_directx.cc
 +++ b/modules/desktop_capture/win/screen_capturer_win_directx.cc
-@@ -144,7 +144,7 @@ void ScreenCapturerWinDirectx::CaptureFrame() {
+@@ -10,6 +10,7 @@
+ 
+ #include "modules/desktop_capture/win/screen_capturer_win_directx.h"
+ 
++#include <windows.h>
+ #include <wrl/client.h>
+ 
+ #include <algorithm>
+@@ -34,6 +35,7 @@
+ #include "rtc_base/logging.h"
+ #include "rtc_base/time_utils.h"
+ #include "rtc_base/trace_event.h"
++#include "rtc_base/win32.h"
+ #include "system_wrappers/include/metrics.h"
+ 
+ namespace webrtc {
+@@ -144,7 +146,7 @@ void ScreenCapturerWinDirectx::CaptureFrame() {
    // Note that the [] operator will create the ScreenCaptureFrameQueue if it
    // doesn't exist, so this is safe.
    ScreenCaptureFrameQueue<DxgiFrame>& frames =
@@ -735,7 +792,7 @@ index e2e6749..f04caf0 100644
  
    frames.MoveToNextFrame();
  
-@@ -154,11 +154,11 @@ void ScreenCapturerWinDirectx::CaptureFrame() {
+@@ -154,19 +156,21 @@ void ScreenCapturerWinDirectx::CaptureFrame() {
    }
  
    DxgiDuplicatorController::Result result;
@@ -749,7 +806,18 @@ index e2e6749..f04caf0 100644
    }
  
    using DuplicateResult = DxgiDuplicatorController::Result;
-@@ -187,7 +187,7 @@ void ScreenCapturerWinDirectx::CaptureFrame() {
+-  if (result != DuplicateResult::SUCCEEDED) {
++  // A screen that DXGI never gets would otherwise fill the log.
++  if (result != DuplicateResult::SUCCEEDED && result != last_result_) {
+     RTC_LOG(LS_ERROR) << "DxgiDuplicatorController failed to capture desktop, "
+                          "error code "
+                       << DxgiDuplicatorController::ResultName(result);
+   }
++  last_result_ = result;
+   RTC_HISTOGRAM_ENUMERATION(
+       "WebRTC.DesktopCapture.Win.DirectXCapturerResult",
+       static_cast<int>(result),
+@@ -187,7 +191,7 @@ void ScreenCapturerWinDirectx::CaptureFrame() {
        break;
      }
      case DuplicateResult::INVALID_MONITOR_ID: {
@@ -758,16 +826,25 @@ index e2e6749..f04caf0 100644
        callback_->OnCaptureResult(Result::ERROR_PERMANENT, nullptr);
        break;
      }
-@@ -234,7 +234,7 @@ bool ScreenCapturerWinDirectx::GetSourceList(SourceList* sources) {
+@@ -234,7 +238,16 @@ bool ScreenCapturerWinDirectx::GetSourceList(SourceList* sources) {
  
  bool ScreenCapturerWinDirectx::SelectSource(SourceId id) {
    if (id == kFullDesktopScreenId) {
 -    current_screen_id_ = id;
 +    current_device_name_.clear();
++    return true;
++  }
++
++  // The controller may not have this screen, because it is new or cannot be
++  // duplicated yet. It looks for the screen when it is asked for a frame.
++  DISPLAY_DEVICEW device = {};
++  device.cb = sizeof(device);
++  if (EnumDisplayDevicesW(nullptr, static_cast<DWORD>(id), &device, 0)) {
++    current_device_name_ = ToUtf8(device.DeviceName);
      return true;
    }
  
-@@ -249,7 +249,7 @@ bool ScreenCapturerWinDirectx::SelectSource(SourceId id) {
+@@ -249,7 +262,7 @@ bool ScreenCapturerWinDirectx::SelectSource(SourceId id) {
      return false;
    }
  
@@ -777,10 +854,10 @@ index e2e6749..f04caf0 100644
  }
  
 diff --git a/modules/desktop_capture/win/screen_capturer_win_directx.h b/modules/desktop_capture/win/screen_capturer_win_directx.h
-index 9bc0953..371fa0e 100644
+index 9bc0953..5e0a200 100644
 --- a/modules/desktop_capture/win/screen_capturer_win_directx.h
 +++ b/modules/desktop_capture/win/screen_capturer_win_directx.h
-@@ -94,13 +94,14 @@ class RTC_EXPORT ScreenCapturerWinDirectx : public DesktopCapturer {
+@@ -94,13 +94,16 @@ class RTC_EXPORT ScreenCapturerWinDirectx : public DesktopCapturer {
    // The underlying DxgiDuplicators may retain a reference to the frames that
    // we ask them to duplicate so that they can continue returning valid frames
    // in the event that the target has not been updated. Thus, we need to ensure
@@ -795,6 +872,8 @@ index 9bc0953..371fa0e 100644
 -  SourceId current_screen_id_ = kFullDesktopScreenId;
 +  // Empty for the full desktop.
 +  std::string current_device_name_;
++  DxgiDuplicatorController::Result last_result_ =
++      DxgiDuplicatorController::Result::SUCCEEDED;
  };
  
  }  // namespace webrtc

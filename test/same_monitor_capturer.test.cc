@@ -39,7 +39,7 @@ class ManualClock : public webrtc::ClockInterface {
 struct Screen {
   std::wstring name;
   std::wstring monitors;
-  std::wstring mode = L"";
+  std::wstring mode = L"1920x1080 at 0,0";
 };
 
 struct Desktop {
@@ -49,9 +49,14 @@ struct Desktop {
   bool has_paths = true;
   bool has_ids = true;
   int reads = 0;
-  int capturers = 0;
   bool select_works = true;
-  bool dxgi_ready = true;
+
+  // The monitors that DXGI cannot duplicate now.
+  std::wstring without_dxgi = L"";
+  // What webrtc's DXGI controller, one for all capturers, found when it last
+  // looked, and when it looks next for a name it does not have.
+  std::optional<std::vector<Screen>> loaded = std::nullopt;
+  int64_t look_at_ms = 0;
 };
 
 class FakeMonitors : public MonitorList {
@@ -97,63 +102,125 @@ class FakeMonitors : public MonitorList {
     }
     return ids;
   }
-  int ScreenCount() const override {
-    return static_cast<int>(desktop_->screens.size());
+  std::vector<std::wstring> ScreenNames() const override {
+    std::vector<std::wstring> names;
+    for (const Screen& screen : desktop_->screens) {
+      names.push_back(screen.name);
+    }
+    return names;
   }
   std::wstring StateOf(const std::wstring& name) const override {
     const std::optional<int> index = IndexOf(name);
-    return index ? L"state " + desktop_->screens[*index].monitors +
-                       desktop_->screens[*index].mode
-                 : std::wstring();
+    if (!index) {
+      return std::wstring();
+    }
+    std::wstring state = desktop_->screens[*index].mode;
+    for (const std::wstring& id : DeviceIdsOf(name)) {
+      state += id;
+    }
+    return state;
   }
 
  private:
   Desktop* const desktop_;
 };
 
-// Captures by name, as webrtc does, whatever monitor is behind it. Fails like
-// webrtc's two capturers when that is missing.
+// Both capture by name, whatever monitor is behind it.
 class FakeCapturer : public webrtc::DesktopCapturer {
  public:
-  FakeCapturer(Desktop* desktop, uint32_t id) : desktop_(desktop), id_(id) {}
+  explicit FakeCapturer(Desktop* desktop) : desktop_(desktop) {}
 
   void Start(Callback* callback) override { callback_ = callback; }
-  bool SelectSource(SourceId id) override {
-    if (!desktop_->select_works || (IsDxgi() && !desktop_->dxgi_ready) ||
-        id >= static_cast<SourceId>(desktop_->screens.size())) {
+
+ protected:
+  void Send(wchar_t monitor, uint32_t capturer_id) {
+    auto frame =
+        std::make_unique<webrtc::BasicDesktopFrame>(webrtc::DesktopSize(1, 1));
+    frame->data()[0] = static_cast<uint8_t>(monitor);
+    frame->set_capturer_id(capturer_id);
+    callback_->OnCaptureResult(Result::SUCCESS, std::move(frame));
+  }
+  void Fail() { callback_->OnCaptureResult(Result::ERROR_TEMPORARY, nullptr); }
+
+  bool Select(SourceId id) {
+    if (id >= static_cast<SourceId>(desktop_->screens.size())) {
       return false;
     }
-    name_ = id < 0 ? desktop_->screens[0].name : desktop_->screens[id].name;
+    name_ = desktop_->screens[id < 0 ? 0 : id].name;
     return true;
   }
-  void CaptureFrame() override {
-    for (const Screen& screen : desktop_->screens) {
+
+  // The first monitor called |name_| in |screens|, or 0.
+  wchar_t Find(const std::vector<Screen>& screens) const {
+    for (const Screen& screen : screens) {
       if (screen.name == name_ && !screen.monitors.empty()) {
-        if (IsDxgi() && !desktop_->dxgi_ready) {
-          break;
-        }
-        auto frame = std::make_unique<webrtc::BasicDesktopFrame>(
-            webrtc::DesktopSize(1, 1));
-        frame->data()[0] = static_cast<uint8_t>(screen.monitors[0]);
-        frame->set_capturer_id(id_);
-        callback_->OnCaptureResult(Result::SUCCESS, std::move(frame));
-        return;
+        return screen.monitors[0];
       }
     }
-    const bool dead = IsDxgi() && desktop_->dxgi_ready;
-    callback_->OnCaptureResult(
-        dead ? Result::ERROR_PERMANENT : Result::ERROR_TEMPORARY, nullptr);
-  }
-
- private:
-  bool IsDxgi() const {
-    return id_ == webrtc::DesktopCapturerId::kScreenCapturerWinDirectx;
+    return 0;
   }
 
   Desktop* const desktop_;
-  const uint32_t id_;
+
+ private:
   Callback* callback_ = nullptr;
   std::wstring name_;
+};
+
+class FakeGdi : public FakeCapturer {
+ public:
+  using FakeCapturer::FakeCapturer;
+
+  bool SelectSource(SourceId id) override {
+    return desktop_->select_works && Select(id);
+  }
+  void CaptureFrame() override {
+    const wchar_t monitor = Find(desktop_->screens);
+    monitor ? Send(monitor, webrtc::DesktopCapturerId::kScreenCapturerWinGdi)
+            : Fail();
+  }
+};
+
+// As the patched ScreenCapturerWinDirectx and its controller. Goes on with a
+// monitor under its old name until the controller looks again.
+class FakeDxgi : public FakeCapturer {
+ public:
+  using FakeCapturer::FakeCapturer;
+
+  bool SelectSource(SourceId id) override { return Select(id); }
+  void CaptureFrame() override {
+    if (!desktop_->loaded) {
+      Load();
+    }
+    const wchar_t monitor = Find(*desktop_->loaded);
+    if (monitor && IsAvailable(monitor)) {
+      Send(monitor, webrtc::DesktopCapturerId::kScreenCapturerWinDirectx);
+      return;
+    }
+    if (monitor || webrtc::TimeMillis() >= desktop_->look_at_ms) {
+      desktop_->loaded.reset();
+      desktop_->look_at_ms = webrtc::TimeMillis() + 3000;
+    }
+    Fail();
+  }
+
+ private:
+  bool IsAvailable(wchar_t monitor) const {
+    for (const Screen& screen : desktop_->screens) {
+      if (screen.monitors.find(monitor) != std::wstring::npos) {
+        return desktop_->without_dxgi.find(monitor) == std::wstring::npos;
+      }
+    }
+    return false;
+  }
+  void Load() {
+    desktop_->loaded.emplace();
+    for (const Screen& screen : desktop_->screens) {
+      if (!screen.monitors.empty() && IsAvailable(screen.monitors[0])) {
+        desktop_->loaded->push_back(screen);
+      }
+    }
+  }
 };
 
 class SameMonitorCapturerTest : public ::testing::Test,
@@ -162,16 +229,13 @@ class SameMonitorCapturerTest : public ::testing::Test,
   void Share(std::vector<Screen> screens, int index) {
     desktop_.screens = std::move(screens);
     capturer_ = std::make_unique<SameMonitorCapturer>(
-        [this]() -> std::unique_ptr<webrtc::DesktopCapturer> {
-          ++desktop_.capturers;
-          return std::make_unique<webrtc::FallbackDesktopCapturerWrapper>(
-              std::make_unique<FakeCapturer>(
-                  &desktop_,
-                  webrtc::DesktopCapturerId::kScreenCapturerWinDirectx),
-              std::make_unique<FakeCapturer>(
-                  &desktop_, webrtc::DesktopCapturerId::kScreenCapturerWinGdi));
-        },
-        std::make_unique<FakeMonitors>(&desktop_));
+        std::make_unique<webrtc::FallbackDesktopCapturerWrapper>(
+            std::make_unique<FakeDxgi>(&desktop_),
+            std::make_unique<FakeGdi>(&desktop_)),
+        std::make_unique<FakeMonitors>(&desktop_), [this] {
+          desktop_.loaded.reset();
+          desktop_.look_at_ms = 0;
+        });
     ASSERT_TRUE(capturer_->SelectSource(index));
     capturer_->Start(this);
   }
@@ -208,7 +272,6 @@ TEST_F(SameMonitorCapturerTest, UndisturbedShareRarelyAsksForMonitors) {
     clock_.Pass(16);
   }
   EXPECT_LE(desktop_.reads, 2);
-  EXPECT_EQ(desktop_.capturers, 1);
 }
 
 TEST_F(SameMonitorCapturerTest, NameThatGoesToAnotherMonitorPauses) {
@@ -231,7 +294,6 @@ TEST_F(SameMonitorCapturerTest, FollowsTheMonitorToAnotherName) {
   EXPECT_EQ(Capture(), kPaused);
   clock_.Pass(500);
   EXPECT_EQ(Capture(), 'A');
-  EXPECT_EQ(desktop_.capturers, 2);
 }
 
 TEST_F(SameMonitorCapturerTest, NewModeOfTheSameMonitorGoesOn) {
@@ -242,7 +304,6 @@ TEST_F(SameMonitorCapturerTest, NewModeOfTheSameMonitorGoesOn) {
   EXPECT_EQ(Capture(), 'B');
   desktop_.screens = {{L"1", L"BC"}};
   EXPECT_EQ(Capture(), 'B');
-  EXPECT_EQ(desktop_.capturers, 1);
 }
 
 TEST_F(SameMonitorCapturerTest, FailedQueryDoesNotPause) {
@@ -275,12 +336,12 @@ TEST_F(SameMonitorCapturerTest, DeviceIdStandsInForAMissingPath) {
 TEST_F(SameMonitorCapturerTest, PathUnreadableAtFirstIsLearned) {
   desktop_.readable = false;
   desktop_.has_ids = false;
-  Share({{L"1", L"A"}, {L"2", L"B"}}, 0);
+  Share({{L"1", L"A"}, {L"2", L"B", L"1280x1024 at 1920,0"}}, 0);
   EXPECT_EQ(Capture(), 'A');
   desktop_.readable = true;
   clock_.Pass(500);
   EXPECT_EQ(Capture(), 'A');
-  desktop_.screens = {{L"1", L"B"}, {L"2", L"A"}};
+  desktop_.screens = {{L"1", L"B", L"1280x1024 at 0,0"}, {L"2", L"A"}};
   EXPECT_EQ(Capture(), kPaused);
   clock_.Pass(500);
   EXPECT_EQ(Capture(), 'A');
@@ -293,7 +354,6 @@ TEST_F(SameMonitorCapturerTest, OnlyScreenWithoutIdentityGoesOnAtAChange) {
   EXPECT_EQ(Capture(), 'A');
   desktop_.screens[0].mode = L"resized";
   EXPECT_EQ(Capture(), 'A');
-  EXPECT_EQ(desktop_.capturers, 1);
 }
 
 TEST_F(SameMonitorCapturerTest, OneOfSeveralWithoutIdentityPausesAtAChange) {
@@ -311,58 +371,50 @@ TEST_F(SameMonitorCapturerTest, OneOfSeveralWithoutIdentityPausesAtAChange) {
   EXPECT_EQ(Capture(), 'A');
 }
 
-TEST_F(SameMonitorCapturerTest, SameNameKeepsTheCapturer) {
-  Share({{L"1", L"A"}, {L"2", L"B"}}, 0);
+TEST_F(SameMonitorCapturerTest, TakenOverScreenWithoutIdentityPauses) {
+  desktop_.readable = false;
+  desktop_.has_ids = false;
+  Share({{L"1", L"A"}, {L"2", L"B", L"1920x1080 at 1920,0"}}, 0);
   EXPECT_EQ(Capture(), 'A');
-  desktop_.screens = {{L"1", L"B"}, {L"2", L"A"}};
-  EXPECT_EQ(Capture(), kPaused);
-  desktop_.screens = {{L"1", L"A"}, {L"2", L"B"}};
-  desktop_.dxgi_ready = false;
-  clock_.Pass(500);
-  EXPECT_EQ(Capture(), 'A');
-  desktop_.dxgi_ready = true;
-  EXPECT_EQ(Capture(), 'A');
-  EXPECT_TRUE(from_dxgi_);
-  EXPECT_EQ(desktop_.capturers, 1);
+  // The second screen gets the name, the place and the size of the first.
+  desktop_.screens = {{L"1", L"B"}};
+  for (int i = 0; i < 5; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(Capture(), kPaused);
+    clock_.Pass(500);
+  }
 }
 
-TEST_F(SameMonitorCapturerTest, NewCapturerTriesDxgiAgain) {
+TEST_F(SameMonitorCapturerTest, FollowsTheMonitorWhenItsNameEnds) {
   Share({{L"1", L"A"}, {L"2", L"B"}}, 0);
   EXPECT_EQ(Capture(), 'A');
-  desktop_.screens = {{L"1", L"B"}, {L"2", L"A"}};
+  desktop_.screens = {{L"2", L"B"}, {L"3", L"A"}};
   EXPECT_EQ(Capture(), kPaused);
-  desktop_.dxgi_ready = false;
-  for (int i = 0; i < 5; ++i) {
+  clock_.Pass(500);
+  EXPECT_EQ(Capture(), 'A');
+  EXPECT_TRUE(from_dxgi_);
+}
+
+TEST_F(SameMonitorCapturerTest, NewNameGetsDxgiOnceItIsReady) {
+  Share({{L"1", L"A"}, {L"2", L"B"}}, 0);
+  EXPECT_EQ(Capture(), 'A');
+  EXPECT_TRUE(from_dxgi_);
+  desktop_.screens = {{L"1", L"B"}, {L"3", L"A"}};
+  desktop_.without_dxgi = L"A";
+  EXPECT_EQ(Capture(), kPaused);
+  for (int i = 0; i < 100; ++i) {
     SCOPED_TRACE(i);
     clock_.Pass(500);
     EXPECT_EQ(Capture(), 'A');
     EXPECT_FALSE(from_dxgi_);
   }
-  desktop_.dxgi_ready = true;
-  clock_.Pass(1000);
-  EXPECT_EQ(Capture(), 'A');
-  EXPECT_TRUE(from_dxgi_);
-  const int capturers = desktop_.capturers;
-  for (int i = 0; i < 20; ++i) {
-    SCOPED_TRACE(i);
-    clock_.Pass(1000);
-    EXPECT_EQ(Capture(), 'A');
-  }
-  EXPECT_EQ(desktop_.capturers, capturers);
-}
-
-TEST_F(SameMonitorCapturerTest, StopsTryingWhenDxgiStaysAway) {
-  Share({{L"1", L"A"}, {L"2", L"B"}}, 0);
-  EXPECT_EQ(Capture(), 'A');
-  desktop_.screens = {{L"1", L"B"}, {L"2", L"A"}};
-  EXPECT_EQ(Capture(), kPaused);
-  desktop_.dxgi_ready = false;
-  for (int i = 0; i < 100; ++i) {
+  desktop_.without_dxgi = L"";
+  for (int i = 0; i < 7; ++i) {
     SCOPED_TRACE(i);
     clock_.Pass(500);
     EXPECT_EQ(Capture(), 'A');
   }
-  EXPECT_LE(desktop_.capturers, 7);
+  EXPECT_TRUE(from_dxgi_);
 }
 
 TEST_F(SameMonitorCapturerTest, MonitorBackUnderItsNameGetsDxgiAgain) {
@@ -375,27 +427,20 @@ TEST_F(SameMonitorCapturerTest, MonitorBackUnderItsNameGetsDxgiAgain) {
     EXPECT_EQ(Capture(), kPaused);
   }
   desktop_.screens = {{L"1", L"A"}};
-  for (int i = 0; i < 3; ++i) {
-    SCOPED_TRACE(i);
-    clock_.Pass(500);
-    EXPECT_EQ(Capture(), 'A');
-  }
+  clock_.Pass(500);
+  EXPECT_EQ(Capture(), 'A');
   EXPECT_TRUE(from_dxgi_);
 }
 
-TEST_F(SameMonitorCapturerTest, ShortDxgiFailureKeepsTheCapturer) {
-  Share({{L"1", L"A"}}, 0);
-  EXPECT_EQ(Capture(), 'A');
-  desktop_.dxgi_ready = false;
-  for (int i = 0; i < 10; ++i) {
+TEST_F(SameMonitorCapturerTest, MonitorWithoutDxgiStaysOnGdi) {
+  desktop_.without_dxgi = L"A";
+  Share({{L"1", L"A"}, {L"2", L"B"}}, 0);
+  for (int i = 0; i < 100; ++i) {
     SCOPED_TRACE(i);
-    clock_.Pass(500);
     EXPECT_EQ(Capture(), 'A');
+    EXPECT_FALSE(from_dxgi_);
+    clock_.Pass(500);
   }
-  desktop_.dxgi_ready = true;
-  EXPECT_EQ(Capture(), 'A');
-  EXPECT_TRUE(from_dxgi_);
-  EXPECT_EQ(desktop_.capturers, 1);
 }
 
 TEST_F(SameMonitorCapturerTest, FailedSelectionStaysPaused) {

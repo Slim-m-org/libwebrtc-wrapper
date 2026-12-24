@@ -34,7 +34,7 @@ class DisplayMonitors : public MonitorList {
   std::vector<std::wstring> DeviceIdsOf(
       const std::wstring& gdi_name) const override;
   std::wstring StateOf(const std::wstring& gdi_name) const override;
-  int ScreenCount() const override;
+  std::vector<std::wstring> ScreenNames() const override;
 };
 
 }  // namespace libwebrtc_capture

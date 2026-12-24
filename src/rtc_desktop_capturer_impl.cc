@@ -26,6 +26,7 @@
 #include "src/capture_region.h"
 #include "third_party/libyuv/include/libyuv.h"
 #ifdef WEBRTC_WIN
+#include "modules/desktop_capture/win/dxgi_duplicator_controller.h"
 #include "modules/desktop_capture/win/window_capture_utils.h"
 #include "src/same_monitor_capturer.h"
 #include "src/win/display_monitors.h"
@@ -60,10 +61,9 @@ std::unique_ptr<webrtc::DesktopCapturer> CreateScreenCapturer(
     const webrtc::DesktopCaptureOptions& options) {
 #ifdef WEBRTC_WIN
   return std::make_unique<SameMonitorCapturer>(
-      [options] {
-        return webrtc::DesktopCapturer::CreateScreenCapturer(options);
-      },
-      std::make_unique<libwebrtc_capture::DisplayMonitors>());
+      webrtc::DesktopCapturer::CreateScreenCapturer(options),
+      std::make_unique<libwebrtc_capture::DisplayMonitors>(),
+      [] { webrtc::DxgiDuplicatorController::Instance()->Reload(); });
 #else
   return webrtc::DesktopCapturer::CreateScreenCapturer(options);
 #endif

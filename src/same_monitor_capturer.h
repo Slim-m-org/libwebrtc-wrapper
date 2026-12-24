@@ -24,20 +24,19 @@ namespace libwebrtc {
 // ERROR_TEMPORARY; once it is back, under whatever name, they go on.
 //
 // A monitor is known by its path, else by its device id. Where Windows gives
-// neither, a share goes on until something changes, and past that when there
-// was and is only one screen.
+// neither, a share goes on until any screen changes, and past that when there
+// was and is only one, still of that name.
 //
 // Has only what RTCDesktopCapturerImpl uses of webrtc::DesktopCapturer.
 class SameMonitorCapturer final : public webrtc::DesktopCapturer,
                                   public webrtc::DesktopCapturer::Callback {
  public:
-  using Factory = std::function<std::unique_ptr<webrtc::DesktopCapturer>()>;
-
-  // |create| makes the capturer that does the work, once here and again when
-  // the monitor comes back under another name.
+  // |capturer| does the work. |reload| makes it drop what it remembers of the
+  // monitors, which may have other names by now.
   SameMonitorCapturer(
-      Factory create,
-      std::unique_ptr<libwebrtc_capture::MonitorList> monitors);
+      std::unique_ptr<webrtc::DesktopCapturer> capturer,
+      std::unique_ptr<libwebrtc_capture::MonitorList> monitors,
+      std::function<void()> reload);
   ~SameMonitorCapturer() override;
 
   void Start(webrtc::DesktopCapturer::Callback* callback) override;
@@ -67,17 +66,13 @@ class SameMonitorCapturer final : public webrtc::DesktopCapturer,
   bool Resume();
   std::optional<std::wstring> FindMonitor();
 
-  // Call when the monitor changed. If the share is on GDI after that though it
-  // was on DXGI before, new capturers try DXGI again for some seconds.
-  void ExpectDxgiAgain();
+  // What StateOf() says of |name_|, and the other screens while that cannot
+  // tell one monitor from another.
+  std::wstring State() const;
 
-  // Replaces |capturer_| by a new one for |name_|, or by none.
-  bool Rebuild();
-
-  const Factory create_;
+  const std::unique_ptr<webrtc::DesktopCapturer> capturer_;
   const std::unique_ptr<libwebrtc_capture::MonitorList> monitors_;
-  // Empty after a failed Rebuild(), and then |paused_| is set.
-  std::unique_ptr<webrtc::DesktopCapturer> capturer_;
+  const std::function<void()> reload_;
   webrtc::DesktopCapturer::Callback* callback_ = nullptr;
 
   // Empty until one screen is selected.
@@ -86,17 +81,10 @@ class SameMonitorCapturer final : public webrtc::DesktopCapturer,
   std::vector<std::wstring> paths_;
   std::vector<std::wstring> device_ids_;
   bool was_only_screen_ = false;
-  // What StateOf() said when |name_| was last found to be right.
+  // What State() said when |name_| was last found to be right.
   std::wstring checked_state_;
   int64_t checked_ms_ = 0;
   bool paused_ = false;
-
-  // Whether this share ever got its frames from DXGI, and whether the last one
-  // came from GDI instead.
-  bool used_dxgi_ = false;
-  bool on_gdi_ = false;
-  int rebuilds_left_ = 0;
-  int64_t rebuild_wait_from_ms_ = 0;
 };
 
 }  // namespace libwebrtc

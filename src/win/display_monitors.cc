@@ -126,15 +126,15 @@ std::vector<std::wstring> DisplayMonitors::DeviceIdsOf(
   }
 }
 
-int DisplayMonitors::ScreenCount() const {
-  int count = 0;
+std::vector<std::wstring> DisplayMonitors::ScreenNames() const {
+  std::vector<std::wstring> names;
   for (DWORD i = 0;; ++i) {
     const std::optional<DISPLAY_DEVICEW> screen = DeviceAt(nullptr, i, 0);
     if (!screen) {
-      return count;
+      return names;
     }
     if (screen->StateFlags & DISPLAY_DEVICE_ACTIVE) {
-      ++count;
+      names.push_back(screen->DeviceName);
     }
   }
 }

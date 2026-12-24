@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -24,12 +26,6 @@ using libwebrtc_capture::MonitorList;
 // How often to ask Windows for the monitors themselves without a sign of a
 // change, and while waiting for ours to come back.
 constexpr int64_t kCheckIntervalMs = 500;
-
-// webrtc's capturer stays with GDI for good once DXGI fails to start or finds
-// its monitor missing. DXGI is often not ready yet when Windows already lists
-// a monitor again.
-constexpr int kMaxRebuilds = 5;
-constexpr int64_t kRebuildIntervalMs = 1000;
 
 std::vector<std::wstring> PathsBehind(
     const std::wstring& name,
@@ -52,11 +48,13 @@ bool HaveCommon(const std::vector<std::wstring>& a,
 
 }  // namespace
 
-SameMonitorCapturer::SameMonitorCapturer(Factory create,
-                                         std::unique_ptr<MonitorList> monitors)
-    : create_(std::move(create)),
+SameMonitorCapturer::SameMonitorCapturer(
+    std::unique_ptr<webrtc::DesktopCapturer> capturer,
+    std::unique_ptr<MonitorList> monitors,
+    std::function<void()> reload)
+    : capturer_(std::move(capturer)),
       monitors_(std::move(monitors)),
-      capturer_(create_()) {}
+      reload_(std::move(reload)) {}
 
 SameMonitorCapturer::~SameMonitorCapturer() = default;
 
@@ -66,31 +64,24 @@ void SameMonitorCapturer::Start(webrtc::DesktopCapturer::Callback* callback) {
 }
 
 bool SameMonitorCapturer::GetSourceList(SourceList* sources) {
-  return capturer_ && capturer_->GetSourceList(sources);
+  return capturer_->GetSourceList(sources);
 }
 
 bool SameMonitorCapturer::SelectSource(SourceId id) {
   name_.clear();
   if (id != webrtc::kFullDesktopScreenId) {
     name_ = monitors_->NameOf(static_cast<int>(id));
+    device_ids_ = monitors_->DeviceIdsOf(name_);
     // Read before the monitors, so a change in between is noticed later.
-    checked_state_ = monitors_->StateOf(name_);
+    checked_state_ = State();
     checked_ms_ = webrtc::TimeMillis();
     paths_ = PathsBehind(name_, monitors_->Active());
-    device_ids_ = monitors_->DeviceIdsOf(name_);
-    was_only_screen_ = monitors_->ScreenCount() == 1;
+    was_only_screen_ = monitors_->ScreenNames().size() == 1;
   }
-  return capturer_ && capturer_->SelectSource(id);
+  return capturer_->SelectSource(id);
 }
 
 void SameMonitorCapturer::CaptureFrame() {
-  if (on_gdi_ && !paused_ && rebuilds_left_ > 0 &&
-      webrtc::TimeMillis() - rebuild_wait_from_ms_ >= kRebuildIntervalMs) {
-    --rebuilds_left_;
-    RTC_LOG(LS_WARNING) << "Screen share tries DXGI again, "
-                        << rebuilds_left_ << " tries left.";
-    paused_ = !Rebuild();
-  }
   if (paused_ && !Resume()) {
     callback_->OnCaptureResult(Result::ERROR_TEMPORARY, nullptr);
     return;
@@ -101,25 +92,18 @@ void SameMonitorCapturer::CaptureFrame() {
 void SameMonitorCapturer::OnCaptureResult(
     webrtc::DesktopCapturer::Result result,
     std::unique_ptr<webrtc::DesktopFrame> frame) {
-  // After the capture and not before, or a change during it would slip by.
-  if (frame && !name_.empty() && !IsSameMonitor()) {
-    RTC_LOG(LS_WARNING) << "Screen share paused: its monitor is gone, "
-                        << monitors_->ScreenCount() << " screens now, "
-                        << paths_.size() << " paths and " << device_ids_.size()
-                        << " device ids known.";
-    paused_ = true;
-    callback_->OnCaptureResult(Result::ERROR_TEMPORARY, nullptr);
-    return;
-  }
-  if (frame) {
-    namespace DesktopCapturerId = webrtc::DesktopCapturerId;
-    on_gdi_ = frame->capturer_id() == DesktopCapturerId::kScreenCapturerWinGdi;
-    if (frame->capturer_id() == DesktopCapturerId::kScreenCapturerWinDirectx) {
-      used_dxgi_ = true;
-      rebuilds_left_ = 0;
+  if (!name_.empty()) {
+    // After the capture and not before, or a change during it would slip by.
+    // Without a frame, the monitor may have gone on to another name.
+    if (frame ? !IsSameMonitor() : State() != checked_state_) {
+      RTC_LOG(LS_WARNING) << "Screen share paused: its monitor changed, "
+                          << monitors_->ScreenNames().size()
+                          << " screens now, " << paths_.size() << " paths and "
+                          << device_ids_.size() << " device ids known.";
+      paused_ = true;
+      callback_->OnCaptureResult(Result::ERROR_TEMPORARY, nullptr);
+      return;
     }
-  } else if (!name_.empty() && monitors_->StateOf(name_) != checked_state_) {
-    ExpectDxgiAgain();
   }
   callback_->OnCaptureResult(result, std::move(frame));
 }
@@ -154,7 +138,8 @@ bool SameMonitorCapturer::IsStillThere(const ActiveMonitors& active,
   }
   if (match == Match::kUnknown && state != checked_state_) {
     const bool identified = !paths_.empty() || !device_ids_.empty();
-    if (identified || !was_only_screen_ || monitors_->ScreenCount() != 1) {
+    if (identified || !was_only_screen_ ||
+        monitors_->ScreenNames().size() != 1) {
       return false;
     }
   }
@@ -162,19 +147,19 @@ bool SameMonitorCapturer::IsStillThere(const ActiveMonitors& active,
   if (paths_.empty()) {
     paths_ = PathsBehind(name_, active);
   }
+  checked_state_ = state;
   if (device_ids_.empty()) {
     device_ids_ = monitors_->DeviceIdsOf(name_);
-  }
-  if (state != checked_state_) {
-    checked_state_ = state;
-    ExpectDxgiAgain();
+    if (!device_ids_.empty()) {
+      checked_state_ = State();
+    }
   }
   return true;
 }
 
 bool SameMonitorCapturer::IsSameMonitor() {
   const int64_t now = webrtc::TimeMillis();
-  const std::wstring state = monitors_->StateOf(name_);
+  const std::wstring state = State();
   if (state == checked_state_ && now - checked_ms_ < kCheckIntervalMs) {
     return true;
   }
@@ -193,66 +178,46 @@ bool SameMonitorCapturer::Resume() {
   if (!name) {
     return false;
   }
-  if (*name != name_ || !capturer_) {
-    if (*name != name_) {
-      name_ = *name;
-      checked_state_ = monitors_->StateOf(name_);
-      // Names may have moved on since the list was read: check the next frame.
-      checked_ms_ = now - kCheckIntervalMs;
-    }
-    if (!Rebuild()) {
-      return false;
-    }
+  if (*name != name_) {
+    name_ = *name;
+    checked_state_ = State();
+    // Names may have moved on since the list was read: check the next frame.
+    checked_ms_ = now - kCheckIntervalMs;
   }
-  ExpectDxgiAgain();
+  reload_();
+  const std::optional<int> index = monitors_->IndexOf(name_);
+  // After a failed selection it would capture the whole desktop.
+  if (!index || !capturer_->SelectSource(*index)) {
+    RTC_LOG(LS_WARNING) << "Screen share cannot select its monitor.";
+    return false;
+  }
   paused_ = false;
   RTC_LOG(LS_WARNING) << "Screen share goes on: its monitor is back.";
   return true;
 }
 
 std::optional<std::wstring> SameMonitorCapturer::FindMonitor() {
-  const std::wstring state = monitors_->StateOf(name_);
+  const std::wstring state = State();
   const ActiveMonitors active = monitors_->Active();
   if (IsStillThere(active, state)) {
     return name_;
   }
-  for (int index = 0;; ++index) {
-    const std::wstring name = monitors_->NameOf(index);
-    if (name.empty()) {
-      return std::nullopt;
-    }
+  for (const std::wstring& name : monitors_->ScreenNames()) {
     if (Compare(name, active) == Match::kYes) {
       return name;
     }
   }
+  return std::nullopt;
 }
 
-void SameMonitorCapturer::ExpectDxgiAgain() {
-  if (used_dxgi_) {
-    rebuilds_left_ = kMaxRebuilds;
-    rebuild_wait_from_ms_ = webrtc::TimeMillis();
+std::wstring SameMonitorCapturer::State() const {
+  std::wstring state = monitors_->StateOf(name_);
+  if (device_ids_.empty()) {
+    for (const std::wstring& name : monitors_->ScreenNames()) {
+      state += L"\n" + name;
+    }
   }
-}
-
-bool SameMonitorCapturer::Rebuild() {
-  on_gdi_ = false;
-  rebuild_wait_from_ms_ = webrtc::TimeMillis();
-  const std::optional<int> index = monitors_->IndexOf(name_);
-  // The old one first, so that nothing remembered from before the change is
-  // left in what the capturers share.
-  capturer_.reset();
-  if (!index) {
-    return false;
-  }
-  capturer_ = create_();
-  capturer_->Start(this);
-  if (!capturer_->SelectSource(*index)) {
-    // It would capture the whole desktop.
-    RTC_LOG(LS_WARNING) << "Screen share cannot select screen " << *index;
-    capturer_.reset();
-    return false;
-  }
-  return true;
+  return state;
 }
 
 }  // namespace libwebrtc
