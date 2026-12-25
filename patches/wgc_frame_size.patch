@@ -1,0 +1,22 @@
+diff --git a/modules/desktop_capture/win/wgc_capture_session.cc b/modules/desktop_capture/win/wgc_capture_session.cc
+index 9a887d7..48d5da5 100644
+--- a/modules/desktop_capture/win/wgc_capture_session.cc
++++ b/modules/desktop_capture/win/wgc_capture_session.cc
+@@ -615,8 +615,15 @@ HRESULT WgcCaptureSession::ProcessFrame() {
+   // If the size has changed since the last capture, we must be sure to use
+   // the smaller dimensions. Otherwise we might overrun our buffer, or
+   // read stale data from the last frame.
+-  int image_height = std::min(size_.Height, new_size.Height);
+-  int image_width = std::min(size_.Width, new_size.Width);
++  // A frame queued before the frame pool was recreated can report the new size
++  // on a texture of the old one, and a copy from outside a texture removes the
++  // device, so the texture is a bound as well.
++  D3D11_TEXTURE2D_DESC texture_desc;
++  texture_2D->GetDesc(&texture_desc);
++  int image_height = std::min({size_.Height, new_size.Height,
++                               static_cast<INT32>(texture_desc.Height)});
++  int image_width = std::min({size_.Width, new_size.Width,
++                              static_cast<INT32>(texture_desc.Width)});
+ 
+   D3D11_BOX copy_region;
+   copy_region.left = 0;

@@ -97,6 +97,7 @@ for %%p in (
   add_libwebrtc_build_target
   allow_176k4_192k_shared_mode_formats
   hdr_screen_capture
+  wgc_frame_size
 ) do (
   call git apply "libwebrtc\patches\%%p.patch" -v --ignore-space-change --ignore-whitespace --whitespace=nowarn
   if errorlevel 1 exit /b 1
